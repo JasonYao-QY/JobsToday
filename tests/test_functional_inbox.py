@@ -60,8 +60,8 @@ class InboxSlice(SliceTest):
 
     def test_done_assessment_stays_done_and_old_items_drop(self):
         out = self.json_out(PRE + dedent("""
-            box = {"items": [it("oa1", "oa", "IMC", D(5), status="done"), it("old", "rejection", "X", D(120))]}
-            M.merge_inbox(box, [it("oa1", "oa", "IMC", D(5))], ["a@x"], {}, {"a@x"})
+            box = {"items": [it("oa1", "oa", "Globex", D(5), status="done"), it("old", "rejection", "X", D(120))]}
+            M.merge_inbox(box, [it("oa1", "oa", "Globex", D(5))], ["a@x"], {}, {"a@x"})
             print(json.dumps([(i["key"], i["status"]) for i in box["items"]]))
         """))
         self.assertEqual(out, [["oa1", "done"]])
