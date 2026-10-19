@@ -21,5 +21,11 @@ venv/
 # macOS
 .DS_Store
 
-# jobs/ slice data: feed cache, jobs.db, the exclusion seed
+# jobs/ slice data: feed cache, jobs.db, the exclusion seed, resume.json, the private mail corpus
 jobs-data/
+
+# copies of saved cover letters, backups made before an update, logs
+letters/
+*.docx
+backup-*/
+logs/

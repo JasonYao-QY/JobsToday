@@ -244,7 +244,7 @@ class Api(object):
 
     @safe
     def version(self):
-        """Cheap change signature: the page polls this and reloads when the CLI (or anything) edits a file."""
+        """Cheap change signature: the page polls this and reloads when anything edits a file."""
         parts = [today_str()]
         for p in (DAILY_FILE, DEADLINES_FILE, INBOX_FILE, CONFIG_FILE, TR.path(APP_DIR)) + JOBS.WATCH_PATHS:
             try:
@@ -335,7 +335,7 @@ class Api(object):
 
     @safe
     def plan_add(self, date, text, note="", urgent=False):
-        """Quick add, like the CLI: '6:10pm Norvia OA 75m' -> time 18:10, title 'Norvia OA', 75 min."""
+        """Quick add: '6:10pm Norvia OA 75m' -> time 18:10, title 'Norvia OA', 75 min."""
         tokens = (text or "").split()
         hhmm, rest = split_time_prefix(tokens)
         mins = None

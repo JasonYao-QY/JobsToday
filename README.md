@@ -19,9 +19,10 @@ three in one place, on one machine, with no account and no server.
 There is no web server and no localhost port. The network is used for three things, each started by a
 button: the IMAP connection to Gmail (Check mail); on the Jobs tab, Prepare downloads the public
 SimplifyJobs listing file from GitHub and then opens each new row's posting page once to read its pay,
-its sponsorship line and, on Workday, the skills it asks for;
-and, only if you set an API key, one request to the Anthropic API when you ask for a posting to be
-checked or a letter drafted.
+its sponsorship line, whether it is still open and, on Workday or Oracle Cloud, the skills it asks for;
+and, only if you set an API key, requests to the Anthropic API: when you ask for a posting to be checked
+or a letter drafted, and during Check mail for the few job emails the rules cannot read with confidence
+(see [Privacy](#privacy)).
 
 ## Requirements
 
@@ -33,14 +34,16 @@ macOS, and Python 3.9 or newer. The core is standard library only; the window ad
 The scripts assume the code lives at `~/.config/today`, alongside its data:
 
 ```sh
-git clone https://github.com/<you>/today.git ~/.config/today
+git clone https://github.com/JasonYao-QY/JobsToday.git ~/.config/today
 cd ~/.config/today
 
 sh install-gui.sh     # venv + pywebview, builds ~/Applications/Today.app, opens it at login
 cp .env.example .env  # optional local settings; git-ignored
 ```
 
-`TODAY_HOME=/some/dir today …` points the app at a different data folder. The tests use it.
+`TODAY_HOME=/some/dir` points the app at a different data folder. The tests use it.
+
+The window is the whole app; the old `today` command-line entry point is gone.
 
 ## The window
 
@@ -56,28 +59,47 @@ cp .env.example .env  # optional local settings; git-ignored
 - **Mail accounts** — add an account with a Google app password, tested over IMAP and saved to the Keychain.
 - **Jobs** — a numbered batch of postings from the SimplifyJobs Summer 2027 list: new since you last looked,
   not already applied to, and not ruled out by the listing's own tags. Each row shows the city picked from a
-  multi-city posting, the resume variant that fits, and why it ranked where it did. Work down the list, type
-  how far you got ("applied through 13"), and those go to Applications and the daily counter. Rows you did
-  not reach stay open and lead the next batch; rows you skip are gone for good. A search box answers "why
-  isn't this company here?". An application on Workday comes with up to ten skills to type into its form,
-  and a company that rejects you over a visa or citizenship goes on the do-not-apply list at the bottom of
-  the tab.
+  multi-city posting, the resume variant that fits, an eligibility color with the sentence it rests on, and
+  why it ranked where it did. Work down the list, type how far you got ("applied through 13"), and those go
+  to Applications and the daily counter. Rows you did not reach stay open and lead the next batch; rows you
+  skip are gone for good. A posting that has closed is dimmed and moved to the bottom. A search box answers
+  "why isn't this company here?". An application on Workday or Oracle Cloud comes with up to ten skills to
+  type into its form, an opened row can draft a cover letter, and a company that rejects you over a visa or
+  citizenship goes on the do-not-apply list at the bottom of the tab.
 - Keys: `N` add, `← →` days, `T` today, `⌘1/2/3/4/5` views, `⌘R` check mail, `Esc` cancel.
 
 ## Mail scan
 
-`today mail add EMAIL` asks for a Google **app password** (Google Account → Security → 2-Step Verification →
-App passwords) and stores it in the macOS Keychain under the service `today-mail`. The scan connects to
-`imap.gmail.com`, searches recent mail with Gmail's query syntax, and classifies what it reads:
+The Mail accounts page takes a Google **app password** (Google Account → Security → 2-Step Verification →
+App passwords), tests it over IMAP and stores it in the macOS Keychain under the service `today-mail`. The
+scan connects to `imap.gmail.com`, searches recent mail with Gmail's query syntax, and classifies what it
+reads, in an order that settles the mail that mentions two things:
 
-- **OA** — assessment invitations (HackerRank, Criteria, HireVue, Canditech, CodeSignal and others), with the
-  deadline and duration pulled from the text when present. A later "thanks for completing" from the same
-  company marks it done.
-- **INTVW** — interview invitations and scheduling requests.
-- **REJ** — rejections. A conditional "if you're not selected…" inside an application confirmation does not
-  count.
-- **NOTE** — other mail with an urgent-looking subject, excluding newsletters.
-- **APPLD** — application confirmations, counted but not listed.
+- **REJ** — rejections, whatever else the mail mentions. A conditional "if you're not selected…" inside an
+  application confirmation does not count.
+- **OA** — assessment invitations (HackerRank, Criteria, HireVue, Canditech, CodeSignal and others), including
+  an "interview" with nobody on the other end (one-way video, an AI interviewer). Only a sentence that asks
+  you something now counts, so a confirmation that describes the assessment that may follow stays a
+  confirmation. A later "thanks for completing" from the same company closes the assessments sent before
+  it, a link that expired closes its assessment, and a reminder joins the assessment it reminds you of.
+- **INTVW** — interview invitations, scheduling requests and confirmations. An invitation that opens by
+  thanking you for the assessment is an interview.
+- **NOTE** — other mail with an urgent-looking subject, excluding newsletters and the companies you only buy
+  from.
+- **APPLD** — application confirmations, counted but not listed. A reminder to finish an application you
+  never sent, a survey, a job alert or an email check is none of these.
+
+Deadlines are read to the minute, in the time zone the mail names ("11:59 PM EST" in October means Eastern
+time as it is then), and never as the time the mail was sent. A window ("within 72 hours", "5 business
+days") counts from the minute the mail was sent; one counted "from the time of application" counts from the
+first mail about that application. When a mail gives several, the earliest wins, unless an exact date
+spells out the window it rounds. "No firm deadline", a time limit once you start, and a promise to write
+back are not deadlines.
+
+The employer is read from the strongest place that has it: the sender's name, then the subject and the body
+(the body first for an assessment platform's own mail), the signature's team line, a Workday tenant in the
+sender's address, and only then the sender's domain. A platform or an ATS is never the employer, and a
+company's short name ("CTC") is shown as the name its applications are under.
 
 Every job email is also read for one sentence: the one that says the job is closed to somebody who needs a
 visa. A rejection is read for a reason given ("we are unable to sponsor"). Other job mail is read the way a
@@ -87,12 +109,30 @@ fetched once more, up to 100 KB. Only that sentence is kept, never the message. 
 asked this is fetched once more at the next Check mail and asked the same question.
 
 An account's first scan reads everything since `history_since` (in `config.json`, changeable on the Mail
-accounts page) and can take a few minutes; later scans read only what they haven't seen. Matching an email
+accounts page) and can take a few minutes; later scans read only what they haven't seen. When the reading
+rules change (`RULES_VERSION` in `mail.py`), the next Check mail reads that mail once more, after copying
+`applications.json` and `inbox.json` into `backup-before-reread-<version>/`, and the records take the new
+reading: an email is corrected where it is filed, one filed under a platform's name moves to the company it
+turns out to be from, and one that is no job event after all is dropped. Nothing done by hand is undone,
+and a deleted application stays deleted. Matching an email
 to an application is by company first, tolerant of forms like `JPMorganChase` against `JPMorgan Chase`, then
 by the role named in the email.
 
 Any Google-hosted address works, including a university Workspace account. If an administrator has app
 passwords disabled, forward that mail to Gmail and one account covers both.
+
+**A second reading, for ambiguous job mail only.** With `TODAY_LLM_KEY` set, the scan asks a small model
+(`mailai.py`) about the few job emails the rules cannot settle: job mail they read as no event at all, mail
+whose words point at two events, an assessment with no deadline found, and an employer known only from the
+sender's domain or the platform's name. Its answer is used only where it quotes the email word for word,
+only for the fields that need it, and never for a deadline at or before the time the mail was sent. Each
+message is asked once (answers are kept by Message-ID in `jobs-data/mailai.json`), and any failure leaves
+the rules' reading as it was. What is sent is in [Privacy](#privacy).
+
+How well the scan reads mail is measured, not guessed: `python3 mail_eval.py` runs every message of a labeled
+corpus through the same code a scan uses and prints a confusion matrix, the assessments, interviews and
+rejections it missed, deadline accuracy to the minute, and employer and role errors (`--ai` adds the second
+reading). The corpus is your own mail, so it lives in `jobs-data/mailcases/` and never in the repository.
 
 ## Jobs
 
@@ -103,6 +143,22 @@ eligible, the batch has seven rows and says so.
 - **Eligibility from metadata.** Term, degree tags, class-standing wording in the title, location, and a
   list of excluded employers. Every posting that is dropped keeps the reason, which is what the search box
   shows.
+- **Eligibility colors.** Every row says where its posting stands on work authorization, with the posting's
+  own sentence: **green** when it sponsors or welcomes F-1, CPT or OPT students; **yellow** when it will not
+  sponsor, which still leaves an internship on CPT; **red** when it requires US citizenship, permanent
+  residency or US-person status, needs a security clearance, excludes F-1, CPT or OPT students by name, or
+  fails a hard gate (term, degree, graduation window, class standing, location); **gray** when it says
+  nothing. Only red hides a posting. A company that rejected you over sponsorship alone is marked yellow,
+  not banned; one that rejected you over citizenship or a clearance is red.
+- **Application caps.** Some companies take only so many applications. `jobs-data/exclusions.seed.json`
+  lists them: a pool shared by several names, a limit, and a fixed period or a rolling window ("three in
+  any 30 days"), plus permanent rules such as a citizenship requirement across a company, which count as
+  red. A full pool hides that company until the date it reopens, which the tab shows; a window nobody
+  published is marked assumed.
+- **Closed postings.** A row is checked against the posting's own ATS where there is a public API for it
+  (Greenhouse, Ashby, Lever, SmartRecruiters, Workday, Oracle Cloud, Eightfold) and otherwise against the
+  page's wording, and checked again when you open it. A closed row is dimmed, sorted last and left out of
+  the counts; one that stays closed for 14 days is retired.
 - **What you have applied to.** `applications.json` is the record, matched with the same company and role
   matching the mail scan uses. An optional `jobs-data/exclusions.seed.json` adds what mail cannot know:
   companies to avoid and applications that never sent a confirmation.
@@ -119,14 +175,20 @@ eligible, the batch has seven rows and says so.
   not hold up (no unit, a rate no internship pays, a band too wide to mean anything), the row shows an
   estimate for the firm's tier instead, marked with a `~`, and says why. Reading pay needs no key: it is
   done by pattern on the page. Having a row verified replaces that reading with the verifier's.
-- **Workday skills.** Workday's application form has a Skills box. A row whose link is on Workday
-  (`myworkdayjobs.com`, `myworkdaysite.com`) lists up to ten skills to type into it: the ones the posting
-  names first, then the rest in your resume's own order. Every one of them is named in
-  `jobs-data/resume.json`, as an item of a `Skills:` line or as a tool one of the bullets mentions, so
-  the form never claims a skill no resume of yours backs. The variant that row picked comes first. A
-  skill only another variant carries is offered when the posting asks for it, or when the picked variant
-  runs out before ten; it is shown in italics and named in the note under the list. The list is set
-  against the posting by the same page read that finds the pay, with no key. Click a skill to copy it.
+- **Skills for the form.** Workday's and Oracle Cloud's application forms have a Skills box. A row whose link
+  is on one of them lists up to ten skills to type into it, drawn from all five resume variants: the ones
+  the posting names first (required before preferred), then a few for the company's line of work, then the
+  rest of the attached variant in your resume's own order. Every one of them is named in
+  `jobs-data/resume.json`, as an item of a `Skills:` line or as a tool one of the bullets mentions, so the
+  form never claims a skill no resume of yours backs. The note under the list says where each group came
+  from. The list is set against the posting by the same page read that finds the pay, with no key. Click
+  a skill to copy it.
+- **Which resume.** Each row picks one of five variants by the kind of role: robotics, embodied AI, autonomy,
+  perception, planning and prediction, and any machine-learning role at a self-driving or robotics company,
+  get MLLM; generative media, LLM post-training, alignment, foundation models and RAG get AIML; data
+  science, analytics and quant research get Data; quant development, trading systems and fintech
+  infrastructure get SWE-fin; the rest get SWE. `jobs-data/resume.json` is built from the resume spec files
+  with `python3 -m jobs.resume <folder>`, verbatim, keeping its do-not-cite list and availability line.
 - **The do-not-apply list.** A company that turns you down over a visa or citizenship is not offered
   again. Rejection emails almost never say why, so the answer is put together from three places: the
   rejection email, when it does give the reason; the posting quoted in that application's own mail; and,
@@ -145,13 +207,19 @@ eligible, the batch has seven rows and says so.
   class standing. With `TODAY_LLM_KEY` set in `.env`, opening a row reads that one posting and checks it,
   and the answer is cached against the page text. Without the key the tab works the same and marks the
   batch unverified.
-- **Cover letters, on request.** An opened row can draft one from the posting. It is written only from
-  `jobs-data/resume.json`, the contents of the resume variant that row picked, so it cannot claim a
-  project the reader is not holding; and the draft is checked for the things that read as machine-written
-  (dashes standing in for clauses, stock openers, three-item rhythm) and sent back once if it trips. Needs
-  the same `TODAY_LLM_KEY`. Both files are personal and stay out of the repository. **Save to document**
-  writes the draft into `~/Documents/Cover Letter.docx` (or `TODAY_LETTER_DOC`), keeping that file's own
-  margins, fonts and styles: every part of it except the text is carried through untouched.
+- **Cover letters, on request.** An opened row can draft one from the posting. The model first picks the
+  one or two experiences closest to the posting and says why (shown above the draft), then opens with a
+  story from the strongest one. It writes only from `jobs-data/resume.json`: the variant that row picked,
+  then facts from your other variants as backup, never anything on the do-not-cite list. The draft is
+  checked for the things that read as machine-written (dashes, colons and rhetorical questions standing in
+  for sentences, stock phrases, three sentences in a row starting with "I", a closing that restates the
+  opening) and sent back once if it trips. Needs the same `TODAY_LLM_KEY`.
+- **Save to document.** Writes the draft into `~/Documents/applications/Cover Letter.docx` (or
+  `TODAY_LETTER_DOC`), keeping that file's own margins, fonts and styles, and always keeps a copy in
+  `letters/` in the data folder, so a draft is never lost. The tab says whether the document can be written.
+  macOS guards Documents: if it refuses, open System Settings → Privacy & Security → Files and Folders, find
+  Today (or Python) and turn on Documents Folder; or add Today.app under Full Disk Access. Then quit and
+  reopen Today.
 
 ## Code layout
 
@@ -164,11 +232,14 @@ today_gui.py   the frontend: pywebview window + the Api the page calls
 web/           index.html, app.css, app.js — inlined into one page at startup, loaded from memory
 plans.py  daily.py  deadlines.py  inbox.py    one feature each, public surface in __all__
 mail.py        IMAP, classifier, scan; the only module that touches mail credentials
+mailai.py      the model's second reading of ambiguous job mail (subject, sender domain, date, trimmed body)
+mail_eval.py   measures the scan on the private labeled corpus
 tracker.py     applications (applications.json)
-report.py      "I applied to X", shared by the CLI and the window
+report.py      "I applied to X", from the window
 workauth.py    one question, asked of a posting or an email: is this job closed to a visa holder? Pure
-jobs/          the Jobs tab: listings, filters, rank, pay, skills, verify, letter, docxout, state, and batch.py
-               together and is the only module there that touches the rest of the app or the API key
+jobs/          the Jobs tab: listings, filters, rank, pay, skills, caps, closed, verify, letter, docxout,
+               resume, state, and batch.py, which ties them together and is the only module there that
+               touches the rest of the app or the API key
 background.py  one long-running job at a time for the window (the mail scan; preparing a batch)
 store.py  timeutil.py  textutil.py  env.py    leaves: depend on nothing
 ```
@@ -195,13 +266,31 @@ Tests reach the app two ways: a slice's public functions against real JSON in a 
 and the `Api` the page calls, driven headlessly. Both check behavior from outside the module being tested,
 so they keep passing however the code is arranged inside. `tests/fixtures/mail_samples.json` pins the
 classifier against realistic message wording; change an expectation only together with the rule change
-that justifies it.
+that justifies it. The people and messages in the tests are invented; a real company's name appears only
+where a rule is about that company (its tier, its short name).
 
 ## Local settings
 
 `.env` in the data folder holds values specific to one install and is git-ignored. `.env.example` lists the
 names. Everything in it is optional. Mail app passwords live in the Keychain, not here; the one secret the
-file may hold is `TODAY_LLM_KEY`, which only `jobs/` reads.
+file may hold is `TODAY_LLM_KEY`, which `jobs/` and `mailai.py` read. `TODAY_CANDIDATE` describes you to the
+posting verifier (degree, school, graduation), so those facts stay out of the source.
+
+## Privacy
+
+Everything stays on your Mac unless a button sends it somewhere. A message body is never stored; the scan
+keeps a subject, a date, a link and, for job mail, at most one sentence about work authorization. Your data
+files (`applications.json`, `inbox.json`, `jobs-data/` with `resume.json` and the mail corpus, `letters/`)
+are git-ignored.
+
+With `TODAY_LLM_KEY` set, three things go to the Anthropic API, each only when asked:
+
+- **Checking a posting:** the posting's text, its company, title and cities, and the `TODAY_CANDIDATE` line.
+- **Drafting a letter:** the posting and the facts in `jobs-data/resume.json`.
+- **The second reading of ambiguous job mail:** the subject, the sender's domain (not the address), the date
+  it was sent, and the body cut to 4,000 characters, with quoted history and the signature taken off and
+  email addresses and phone numbers masked. Only mail the rules find ambiguous is sent; the answers are
+  cached locally by Message-ID, so a message is sent once.
 
 ## Notes
 

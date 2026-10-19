@@ -48,7 +48,6 @@ class ReportSlice(SliceTest):
         """))
         self.assertEqual(out, {"title": "Job goal", "count": 1, "target": 10})
 
-
     def test_mail_found_it_first_still_counts_once(self):
         """Ordering (B) from the review: the scan ingested the confirmation, then you report it."""
         out = self.json_out(dedent("""

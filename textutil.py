@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Two tiny text helpers shared by the CLI, the inbox summary and the mail scan. Leaf module.
+"""Two tiny text helpers shared by the inbox summary, the mail scan and the window. Leaf module.
 
 Public: clip(s, n) shortens to n characters with an ellipsis; plural(n, word) -> "1 item" / "2 items".
 """

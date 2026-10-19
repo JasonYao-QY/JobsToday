@@ -1,7 +1,8 @@
 """Smoke: the window's bridge (today_gui.Api) still imports and answers against a temp data folder.
 
 The Api swallows exceptions into {"error": ...} to keep the window alive, so this checks for that key
-explicitly. Behavior is covered by the CLI acceptance tests; this only guards the wiring the window uses."""
+explicitly. Behavior is covered by the functional tests of each slice; this only guards the wiring the
+window uses."""
 import os
 import shutil
 import subprocess

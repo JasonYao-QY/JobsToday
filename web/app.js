@@ -1010,7 +1010,7 @@ function wire() {
   });
 }
 
-/* ---------- keep current: files changed by the CLI, midnight, countdowns ---------- */
+/* ---------- keep current: files changed elsewhere, midnight, countdowns ---------- */
 async function tick() {
   const v = await window.pywebview.api.version().catch(() => null);
   if (v && !v.error) {

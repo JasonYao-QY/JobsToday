@@ -1558,7 +1558,7 @@ def scan_all(cfg, progress=lambda t: None, history=False):
         progress("Connecting to %s…" % acct)
         pw = password_get(acct, cfg)
         if not pw:
-            errors[acct] = "no password saved — run: today mail add %s" % acct
+            errors[acct] = "no password saved for %s: add it on the Mail accounts page" % acct
             continue
         again_all = acct in stale                # a history rescan of such an account is this read too
         first = acct not in tr["history"]

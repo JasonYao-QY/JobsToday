@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Reporting an application yourself ("I applied to Acme, SWE Intern"), for the CLI and the window alike.
+"""Reporting an application yourself ("I applied to Acme, SWE Intern"), from the window.
 
 It touches two slices through their public functions: the application tracker gets an "applied" event with
 source "reported", and the daily counter that counts applications goes up by one, once per application.
