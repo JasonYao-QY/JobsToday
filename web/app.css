@@ -282,6 +282,8 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; background: var
 .jobs .row .why { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text3); }
 .jobs .row.ended .co { color: var(--text2); font-weight: 500; }
 .jobs .row.ended .pos, .jobs .row.ended .role { color: var(--text3); }
+.jobs .row.closed { opacity: .55; }
+.jobs .row.closed.open { opacity: .8; }
 .jobs .row .btn { flex: none; }
 .jobs .row .acts { margin: 0; }
 .jst-applied, .jst-ok { color: var(--green); background: var(--green-soft); }

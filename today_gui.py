@@ -724,6 +724,22 @@ class Api(object):
         return {"kind": "skills", "position": position, "matched": got["matched"], "read": got["read"]}
 
     @safe
+    def jobs_check(self, position):
+        """Ask again whether one row's posting is open, when he opens the row. A network call, so off the
+        UI thread; when something else is running it is simply not asked this time."""
+        try:
+            position = int(position)
+        except (TypeError, ValueError):
+            raise UserError("which row?")
+        return {"started": bool(self._jobs.start(self._jobs_check_work, position))}
+
+    def _jobs_check_work(self, progress, position):
+        progress("Checking whether posting %d is still open…" % position)
+        with contextlib.closing(JOBS.connect()) as conn:
+            got = JOBS.check_row(conn, position)
+        return {"kind": "check", "position": position, "closed": got["closed"], "changed": got["changed"]}
+
+    @safe
     def jobs_letter(self, position):
         """Draft a cover letter for one row. A page fetch and a long model call, so off the UI thread.
 

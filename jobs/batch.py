@@ -64,7 +64,7 @@ import tracker
 import workauth
 from store import APP_DIR
 
-from jobs import caps, docxout, filters, letter, listings, pay, rank, skills, state, verify
+from jobs import caps, closed, docxout, filters, letter, listings, pay, rank, skills, state, verify
 
 __all__ = [
     "DATA_DIR",
@@ -125,6 +125,10 @@ WATCH_PATHS = (DB_PATH, DB_PATH + "-wal")
 
 # Reading pay opens every open row's posting, so it is kept short: a page that has not answered in this
 # many seconds is treated as unreadable and tried again at the next Prepare.
+# A posting seen closed this many days running leaves the batch at the next Prepare (marked skipped, with
+# the reason kept for the search box). Before that it stays at the bottom, dimmed, in case it reopens.
+CLOSED_RETIRE_DAYS = 14
+
 PAY_FETCH_TIMEOUT = 15
 PAY_WORKERS = 6
 
@@ -814,6 +818,17 @@ def _is_closed(row):
     return ((row.get("detail") or {}).get("closed") or {}).get("state") == "closed"
 
 
+def _closed_days(row, today):
+    """How many days the row's posting has been seen closed without a break; -1 when it is not closed."""
+    rec = (row.get("detail") or {}).get("closed") or {}
+    if rec.get("state") != "closed":
+        return -1
+    try:
+        return (today - datetime.date.fromisoformat(rec.get("since") or rec.get("checked"))).days
+    except (TypeError, ValueError):
+        return 0
+
+
 def _waiting_rows(rows):
     """The rows still waiting on him: shown, not red (unless kept), not at a full cap, not closed. These are
     what "N rows open" counts and what a report covers."""
@@ -822,11 +837,12 @@ def _waiting_rows(rows):
 
 
 def _retire_blocked(conn, batch, rows, now=None):
-    """Mark skipped the rows of `rows` he can no longer apply to: red ones (not kept) and ones at a company
-    whose cap filled up, keeping why on each for the search box. -> the positions retired."""
+    """Mark skipped the rows of `rows` he can no longer apply to: red ones (not kept), ones at a company
+    whose cap filled up, and ones whose posting has been closed for CLOSED_RETIRE_DAYS, keeping why on
+    each for the search box. -> the positions retired."""
     if batch is None or not rows:
         return set()
-    marks, capped = _marks(conn), _capped_now(conn, now)
+    marks, capped, today = _marks(conn), _capped_now(conn, now), _today(now)
     gone = {}
     for r in rows:
         st = row_stance(r, marks)
@@ -835,6 +851,10 @@ def _retire_blocked(conn, batch, rows, now=None):
             gone[r["position"]] = {"why": "not_eligible", "label": st["why"], "text": st["text"]}
         elif cap:
             gone[r["position"]] = {"why": "capped", "label": cap["text"], "text": ""}
+        elif _closed_days(r, today) >= CLOSED_RETIRE_DAYS:
+            rec = r["detail"]["closed"]
+            gone[r["position"]] = {"why": "closed", "label": "closed since %s, last checked %s"
+                                   % (rec.get("since") or rec["checked"], rec["checked"]), "text": rec["how"]}
     for pos, why in gone.items():
         state.set_row_detail(conn, batch["id"], pos, "retired", why)
     if gone:
@@ -889,17 +909,21 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
 
     current = state.open_batch(conn)
     carried = _unreported(conn, current)
-    # A red row leaves here: it is marked skipped with the reason kept, so the search box can say why it
-    # went. One he kept by hand stays. The rest carry over as before, but only the open ones count toward
-    # n: a closed posting (or one that may have closed) is carried along at the bottom without taking a
-    # new posting's place.
+    # A red row leaves here, and so does one at a full cap or closed for CLOSED_RETIRE_DAYS: each is marked
+    # skipped with the reason kept, so the search box can say why it went. A red one he kept by hand stays.
+    # The rest carry over as before, but only the open ones count toward n: a posting closed more recently
+    # is carried along at the bottom without taking a new posting's place, in case it reopens.
     out_red = _retire_blocked(conn, current, carried, now)
     carried = [r for r in carried if r["position"] not in out_red]
     fresh = ordered[: max(0, n - len([r for r in carried if not _is_closed(r)]))]
 
     created = False
     if fresh:
-        rows = [_carry(r) for r in carried] + [_row(e, backlog=e["key"] in swept_keys) for e in fresh]
+        # Closed carried rows go last, after the new postings, so the numbers he reports "applied through"
+        # run down the rows he can still apply to.
+        rows = ([_carry(r) for r in carried if not _is_closed(r)]
+                + [_row(e, backlog=e["key"] in swept_keys) for e in fresh]
+                + [_carry(r) for r in carried if _is_closed(r)])
         bid = state.create_batch(conn, rows, requested=n, now=now)
         if carried:
             # Only now does the old batch let go of them; done second so a crash in between duplicates
@@ -1143,13 +1167,44 @@ def _unread(row, profile):
             and (d.get("skills") or {}).get("read") != "page")
 
 
-def read_postings(conn, fetch=None, progress=None):
+def _check_closed(url, page):
+    """closed.check for one row; a module-level function so tests can stand in for the network."""
+    return closed.check(url, page=page)
+
+
+def _safe_check(check, url, page):
+    try:
+        return check(url, page)
+    except Exception as e:                         # noqa: BLE001 - a failed check is "unknown", never a crash
+        return {"state": "unknown", "how": "could not ask: %s" % type(e).__name__,
+                "checked": datetime.date.today().isoformat()}
+
+
+def _keep_closed(conn, batch_id, row, st):
+    """Store what a check found on the row under "closed": {"state", "how", "checked", "since"}.
+
+    since  the first check in a row of checks that found it closed, so the tab can tell a posting that
+           closed today from one that has been closed for weeks; None while it is open
+    An "unknown" answer (the site did not answer, or nothing tells) changes nothing: what an earlier check
+    knew stands. -> True when the row is closed now."""
+    had = (row.get("detail") or {}).get("closed") or {}
+    if st["state"] == "unknown":
+        return had.get("state") == "closed"
+    rec = {"state": st["state"], "how": st["how"], "checked": st["checked"], "since": None}
+    if st["state"] == "closed":
+        rec["since"] = had.get("since") if had.get("state") == "closed" and had.get("since") else st["checked"]
+    state.set_row_detail(conn, batch_id, row["position"], "closed", rec)
+    return st["state"] == "closed"
+
+
+def read_postings(conn, fetch=None, progress=None, check=None):
     """Read each open row's posting once and keep what it says: the pay, the work-authorization line,
     and for a Workday row the skills to enter.
 
-    -> {"rows", "posting", "estimate", "fetched", "unreadable"}
+    -> {"rows", "posting", "estimate", "fetched", "unreadable", "closed"}
 
     rows        open rows looked at
+    closed      of those, how many are closed now (closed.py asked their ATS, or read their page)
     posting     how many now show the posting's pay figure
     estimate    how many show our estimate: the posting gave no figure, or one that does not hold up
     fetched     pages fetched by this call
@@ -1164,15 +1219,19 @@ def read_postings(conn, fetch=None, progress=None):
     A page is fetched when the row's pay still needs it, or when it has not been read yet for the other
     two things (_unread). One fetch serves all three. No key is used and no model is called.
 
-    `fetch(url)` -> a verify.page_text result; injectable for tests. `progress(done, total)` is called as
-    each page comes back. Pages are fetched a few at a time on threads; the database is only touched from
-    the caller's thread.
+    Every open row is also asked whether its posting is still open (closed.py): with its page when the
+    page is read anyway, else through its ATS's public API, else by fetching the page for that alone.
+
+    `fetch(url)` -> a verify.page_text result, and `check(url, page)` -> a closed.check result; both
+    injectable for tests. `progress(done, total)` is called as each page comes back. Pages are fetched a
+    few at a time on threads; the database is only touched from the caller's thread.
     """
-    out = {"rows": 0, "posting": 0, "estimate": 0, "fetched": 0, "unreadable": 0}
+    out = {"rows": 0, "posting": 0, "estimate": 0, "fetched": 0, "unreadable": 0, "closed": 0}
     b = state.open_batch(conn)
     if b is None:
         return out
     fetch = fetch or (lambda url: verify.page_text(url, timeout=PAY_FETCH_TIMEOUT))
+    check = check or _check_closed
     profile = _profile()
 
     def settle(row, got):
@@ -1180,6 +1239,7 @@ def read_postings(conn, fetch=None, progress=None):
         out[got["source"]] += 1
 
     todo = []                                      # (row, whether its pay is waiting on the page)
+    rest = []                                      # rows whose page is not needed: only asked if still open
     for r in _unreported(conn, b):
         out["rows"] += 1
         d = r["detail"] or {}
@@ -1201,18 +1261,32 @@ def read_postings(conn, fetch=None, progress=None):
                 wants_pay = True
         if wants_pay or _unread(r, profile):
             todo.append((r, wants_pay))
-    if not todo:
+        elif r["url"]:
+            rest.append(r)
+    if not todo and not rest:
         return out
 
     def one(row, wants_pay):
-        try:
-            return row, wants_pay, fetch(row["url"])
-        except Exception as e:                     # noqa: BLE001 - one bad page must not cost the rest
-            return row, wants_pay, {"readable": False, "text": "", "error": "%s: %s" % (type(e).__name__, e)}
+        # wants_pay None: the page is not needed, only whether the posting is still open.
+        page = None
+        if wants_pay is not None:
+            try:
+                page = fetch(row["url"])
+            except Exception as e:                 # noqa: BLE001 - one bad page must not cost the rest
+                page = {"readable": False, "text": "", "error": "%s: %s" % (type(e).__name__, e)}
+        return row, wants_pay, page, _safe_check(check, row["url"], page)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(PAY_WORKERS, len(todo))) as pool:
-        for fut in concurrent.futures.as_completed([pool.submit(one, r, w) for r, w in todo]):
-            row, wants_pay, page = fut.result()
+    # Every open row is asked whether its posting is still open, at every Prepare: a closed one stops
+    # counting, and one that reopens comes back. A row whose page is read anyway is asked with that page
+    # (closed.py reads its words; for a known ATS it asks the ATS); the rest only ask their ATS.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=PAY_WORKERS) as pool:
+        jobs_ = [pool.submit(one, r, w) for r, w in todo] + [pool.submit(one, r, None) for r in rest]
+        for fut in concurrent.futures.as_completed(jobs_):
+            row, wants_pay, page, st = fut.result()
+            if _keep_closed(conn, b["id"], row, st):
+                out["closed"] += 1
+            if wants_pay is None:
+                continue
             track = (row["detail"] or {}).get("track")
             readable = bool(page.get("readable"))
             out["fetched"] += 1
@@ -1229,6 +1303,29 @@ def read_postings(conn, fetch=None, progress=None):
 
 # The name it had while pay was all it read. The pay tests, and anything written against them, use it.
 read_pay = read_postings
+
+
+def check_row(conn, position, check=None):
+    """Ask again whether one row's posting is open, when he opens the row. -> {"closed", "changed"}
+
+    closed   the row's record as it now stands ({"state", "how", "checked", "since"}), or the unknown
+             answer when nothing could tell and nothing was known before
+    changed  True when the answer moved the row between open and closed
+    Works on any row of the open batch, so a closed one can come back. `check` is injectable for tests."""
+    b = _require_open(conn)
+    row = _batch_row(conn, b, position)
+    before = _is_closed(row)
+    st = _safe_check(check or _check_closed, row["url"], None)
+    now_closed = _keep_closed(conn, b["id"], row, st)
+    rec = (_batch_row(conn, b, position)["detail"] or {}).get("closed") or st
+    return {"closed": rec, "changed": before != now_closed}
+
+
+def _batch_row(conn, b, position):
+    row = next((r for r in state.batch_rows(conn, b["id"]) if r["position"] == int(position)), None)
+    if row is None:
+        raise ValueError("no position %s in this batch" % position)
+    return row
 
 
 def read_applied(conn, fetch=None, progress=None):
@@ -1278,23 +1375,24 @@ def read_applied(conn, fetch=None, progress=None):
 # lazy verification
 # ----------------------------------------------------------------------------
 
-def verify_row(conn, position, fetch=None, transport=None):
+def verify_row(conn, position, fetch=None, transport=None, check=None):
     """Verify one row of the open batch, when he opens it. The verdict is stored on the row and returned.
 
-    No key: the row is marked unverified and nothing is fetched or paid for. `fetch` and `transport` are
-    injectable for tests.
+    No key: the row is marked unverified and nothing is fetched or paid for. Either way the row is asked
+    again whether its posting is open (with the page the verifier read, when there is one). `fetch`,
+    `transport` and `check` are injectable for tests.
     """
     b = _require_open(conn)
     row = next((r for r in state.batch_rows(conn, b["id"]) if r["position"] == int(position)), None)
     if row is None:
         raise ValueError("no position %s in this batch" % position)
     key = env.get(KEY_NAME)
+    seen = []                           # the page the verifier is given, to read the rest off it below
     if not key:
         v = verify.NullVerifier().verify(row, "")
         v.update(summary="Not verified: no %s in .env." % KEY_NAME, page_hash=None, cached=False,
                  readable=None, error=None)
     else:
-        seen = []                       # the page the verifier is given, to read the rest off it below
 
         def fetch_and_keep(url):
             seen.append((fetch or verify.page_text)(url))
@@ -1309,6 +1407,7 @@ def verify_row(conn, position, fetch=None, transport=None):
             fetch=fetch_and_keep)
         if seen:
             _keep_page(conn, b["id"], row, seen[-1], _profile())
+    _keep_closed(conn, b["id"], row, _safe_check(check or _check_closed, row["url"], seen[-1] if seen else None))
     state.set_row_detail(conn, b["id"], row["position"], "verdict", v)
     if v.get("pay"):
         # The verifier read the whole posting, so its figure replaces one found by pattern or estimated.
@@ -1319,12 +1418,12 @@ def verify_row(conn, position, fetch=None, transport=None):
     return v
 
 
-def skills_row(conn, position, fetch=None):
+def skills_row(conn, position, fetch=None, check=None):
     """Read one Workday row's posting for the skills to enter, when he opens the row and the list has
     not been set against the posting yet. -> the skills dict now on the row (see skills.recommend).
 
     One page fetch, no key, no model. What else the page says is kept too, exactly as read_postings
-    keeps it. `fetch` is injectable for tests."""
+    keeps it, and whether the posting is still open. `fetch` and `check` are injectable for tests."""
     b = _require_open(conn)
     row = next((r for r in state.batch_rows(conn, b["id"]) if r["position"] == int(position)), None)
     if row is None:
@@ -1335,7 +1434,9 @@ def skills_row(conn, position, fetch=None):
     if profile is None:
         raise ValueError("no jobs-data/%s, so there are no skills to take from your resume"
                          % letter.PROFILE_NAME)
-    _keep_page(conn, b["id"], row, (fetch or verify.page_text)(row["url"]), profile)
+    page = (fetch or verify.page_text)(row["url"])
+    _keep_page(conn, b["id"], row, page, profile)
+    _keep_closed(conn, b["id"], row, _safe_check(check or _check_closed, row["url"], page))
     row = next(r for r in state.batch_rows(conn, b["id"]) if r["position"] == int(position))
     return row["detail"]["skills"]
 
@@ -1446,6 +1547,10 @@ def why_dropped(conn, company):
                     "skipped": "was in batch %d at position %d; you skipped it",
                     "carried": "was in batch %d at position %d and carried forward"}[h["status"]]
             text = ("It " + word + ".") % (h["batch_id"], h["position"])
+            shut = (h.get("detail") or {}).get("closed") or {}
+            if h["status"] == "shown" and shut.get("state") == "closed":
+                text += " The posting looks closed (checked %s: %s), so it does not count." % (
+                    shut.get("checked"), shut.get("how"))
             retired = (h.get("detail") or {}).get("retired") or {}
             if h["status"] == "skipped" and retired.get("why") == "not_eligible":
                 text = ("It was in batch %d at position %d and was taken out as not eligible: %s%s."

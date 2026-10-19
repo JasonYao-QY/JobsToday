@@ -62,6 +62,12 @@ class JobsHomeTest(unittest.TestCase):
                               lambda name, default="": key if name == batch.KEY_NAME else default)
         p.start()
         self.addCleanup(p.stop)
+        # Whether a posting is still open is asked over the network (jobs/closed.py). Here nothing can
+        # tell, unless a test says otherwise.
+        p = mock.patch.object(batch, "_check_closed", lambda url, page: {
+            "state": "unknown", "how": "not asked in tests", "checked": "2026-10-03"})
+        p.start()
+        self.addCleanup(p.stop)
 
     def conn(self):
         c = batch.connect()

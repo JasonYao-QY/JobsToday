@@ -81,7 +81,8 @@ class PayOnRows(JobsHomeTest):
         self.assertEqual((pay["Jane Street"]["text"], pay["Jane Street"]["source"]), ("$115/hr", "posting"))
         self.assertEqual(pay["General Motors"]["text"], "$47–55/hr")
         self.assertIn("$8,100 - $9,600 per month", pay["General Motors"]["note"])
-        self.assertEqual(out, {"rows": 5, "posting": 2, "estimate": 3, "fetched": 5, "unreadable": 1})
+        self.assertEqual(out, {"rows": 5, "posting": 2, "estimate": 3, "fetched": 5, "unreadable": 1,
+                               "closed": 0})
 
     def test_a_posting_with_no_figure_or_an_unsound_one_keeps_the_estimate_and_says_why(self):
         conn = self.conn()
@@ -104,7 +105,8 @@ class PayOnRows(JobsHomeTest):
         del calls[:]
         again = batch.read_pay(conn, fetch=fake_fetch(calls=calls))
         self.assertEqual(calls, ["https://example.test/gone"])
-        self.assertEqual(again, {"rows": 5, "posting": 2, "estimate": 3, "fetched": 1, "unreadable": 1})
+        self.assertEqual(again, {"rows": 5, "posting": 2, "estimate": 3, "fetched": 1, "unreadable": 1,
+                                 "closed": 0})
         # ... and it is picked up once the site answers.
         ok = dict(PAGES, **{"https://example.test/gone": BODY + "\nPay: $41 per hour."})
         batch.read_pay(conn, fetch=fake_fetch(ok))

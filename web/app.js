@@ -501,6 +501,8 @@ function jobFacts(j) {
   } else if (open) {
     out.push(["", plural(open, "row") + " not yet reported. Report how far you got, or skip what you passed on; the rest carries over to the top of the next batch."]);
   }
+  const shut = j.rows.filter((r) => r.status === "shown" && isClosed(r)).length;
+  if (shut) out.push(["", plural(shut, "posting looks", "postings look") + " closed. They are at the bottom and do not count."]);
   if (lp && lp.created && lp.found < lp.requested)
     out.push(["", "Asked for " + lp.requested + ", found " + plural(lp.found, lp.swept ? "eligible posting" : "new eligible posting") + (lp.swept ? " (" + lp.swept + " from the backlog)" : "") + (lp.carried ? " (plus " + lp.carried + " carried over)" : "") + "."]);
   // The backlog sweep. What it lets in and how much is left are decided in jobs/batch.py; the count is
@@ -533,13 +535,17 @@ function jobFacts(j) {
 
 function shortPart(p) { return (p.points > 0 ? "+" : "") + p.points + " " + (p.label || p.text.replace(/\.$/, "")); }
 
+// Whether a posting is still open is decided in jobs/closed.py and kept on the row; this only shows it.
+function isClosed(r) { return !!(r.detail && r.detail.closed && r.detail.closed.state === "closed"); }
+
 function jobRow(r) {
   const j = S.jobs, d = r.detail || {}, live = r.status === "shown", open = S.jOpen === r.position;
+  const shut = live && isClosed(r);
   const parts = (d.parts || []).filter((p) => p.points);
   const state = r.status === "applied" ? h("span", { class: "stage jst-applied" }, "Applied")
     : r.status === "skipped" ? h("span", { class: "stage jst-skipped" }, "Skipped")
     : d.carried_from != null ? h("span", { class: "stage jst-carried", title: "Unfinished in the previous batch, so it is first in this one" }, "Carried over") : null;
-  return h("div", { class: "row" + (live ? "" : " ended") + (open ? " open" : ""), onclick: () => toggleJob(r) },
+  return h("div", { class: "row" + (live ? "" : " ended") + (shut ? " closed" : "") + (open ? " open" : ""), onclick: () => toggleJob(r) },
     h("div", { class: "pos" }, r.position),
     h("div", { class: "main-col" },
       h("div", { class: "co selectable" }, r.company),
@@ -553,7 +559,8 @@ function jobRow(r) {
     r.resume ? h("span", { class: "chip", title: "Recommended resume" + (d.resume_why ? ": " + d.resume_why : "") }, r.resume) : null,
     d.backlog ? h("span", { class: "stage jst-backlog", title: "Posted before your cutoff; the backlog sweep let it in on its score" }, "Backlog") : null,
     stanceChip(r.stance), r.capped && live ? h("span", { class: "stage jst-skipped", title: "This company's application cap is full" }, r.capped) : null, state,
-    live && r.url ? h("button", { class: "btn primary", title: r.url, onclick: (e) => { e.stopPropagation(); call("open_url", r.url); } }, "Apply") : null);
+    shut ? h("span", { class: "stage jst-skipped", title: d.closed.how }, "Closed (checked " + d.closed.checked + ")") : null,
+    live && r.url ? h("button", { class: shut ? "btn" : "btn primary", title: r.url, onclick: (e) => { e.stopPropagation(); call("open_url", r.url); } }, shut ? "Open" : "Apply") : null);
 }
 
 function jobDetail(r) {
@@ -572,6 +579,13 @@ function jobDetail(r) {
       } }, r.stance.kept ? "Let it go at the next Prepare" : "Keep it anyway"),
         h("span", { class: "meta" }, r.stance.kept ? "You kept this one." : "Red rows leave the batch at the next Prepare.")));
   }
+  const c = d.closed;
+  if (c && c.state === "closed")
+    kids.push(h("div", { class: "jsect" }, "Still open?"), h("div", { class: "selectable" },
+      "Closed: " + c.how.replace(/\.$/, "") + ". Seen closed since " + (c.since || c.checked) + ", last checked " + c.checked
+      + ". It does not count toward the batch and is checked again whenever you open it; after 14 days closed it leaves at the next Prepare."));
+  else if (c && c.state === "open")
+    kids.push(h("div", { class: "jsect" }, "Still open?"), h("div", { class: "selectable meta" }, "Open (checked " + c.checked + ": " + c.how.replace(/\.$/, "") + ")."));
   kids.push(h("div", { class: "jsect" }, "Why it ranked here"), score);
   // Which number this is (the posting's or ours) and why is decided in jobs/pay.py; the note says it.
   if (d.pay) kids.push(h("div", { class: "jsect" }, "Expected pay"), h("div", { class: "selectable" }, d.pay.text + "  ·  " + d.pay.note));
@@ -669,8 +683,16 @@ function toggleJob(r) {
   // Verifying reads the page, and what the page says about skills is kept with the verdict, so a Workday
   // row is only read for its skills when there is nothing to verify. A page that could not be read is
   // left to the next Prepare, which tries it again; opening the row does not.
+  // Verifying and reading the skills also ask whether the posting is still open. Otherwise opening a row
+  // asks on its own: always for a row shown closed, and at most once a day for the rest.
   if (j.verifier === "llm" && !d.verdict) verifyJob(r.position);
   else if (r.workday && j.letter_profile && (d.skills || {}).read == null) readSkills(r.position);
+  else if (r.url && (isClosed(r) || !d.closed || d.closed.checked !== iso(new Date()))) checkJob(r.position);
+}
+
+async function checkJob(position) {
+  const r = await call("jobs_check", position);
+  if (r && r.started) { S.jBusy = "Checking whether posting " + position + " is still open…"; renderJobs(); }
 }
 
 async function readSkills(position) {
@@ -710,9 +732,10 @@ function renderJobs() {
   // the batch at the next Prepare and do not count.
   const red = (r) => r.status === "shown" && r.stance && r.stance.blocked;
   const capped = (r) => r.status === "shown" && !red(r) && !!r.capped;
+  const closed = (r) => r.status === "shown" && !red(r) && !capped(r) && isClosed(r);
   const add = (r) => { box.append(jobRow(r)); if (S.jOpen === r.position) box.append(jobDetail(r)); };
-  for (const r of j.rows) if (!red(r) && !capped(r)) add(r);
-  const reds = j.rows.filter(red), caps = j.rows.filter(capped);
+  for (const r of j.rows) if (!red(r) && !capped(r) && !closed(r)) add(r);
+  const reds = j.rows.filter(red), caps = j.rows.filter(capped), shut = j.rows.filter(closed);
   if (reds.length) {
     box.append(h("div", { class: "sect" }, "Not eligible: taken out at the next Prepare (" + reds.length + ")"));
     for (const r of reds) add(r);
@@ -720,6 +743,11 @@ function renderJobs() {
   if (caps.length) {
     box.append(h("div", { class: "sect" }, "Company cap reached: taken out at the next Prepare (" + caps.length + ")"));
     for (const r of caps) add(r);
+  }
+  // Closed postings sort last and do not count; they stay in case one reopens (opening a row asks again).
+  if (shut.length) {
+    box.append(h("div", { class: "sect" }, "Closed: not counted, checked again when you open one (" + shut.length + ")"));
+    for (const r of shut) add(r);
   }
 }
 
@@ -839,6 +867,7 @@ window.onJobs = (p) => {
   const errs = Object.values(p.errors || {});
   if (errs.length) toast(errs.join(", "), true);
   else if (p.kind === "letter" && p.letter && p.letter.error) toast(p.letter.error, true);
+  else if (p.kind === "check" && p.changed) toast(p.closed.state === "closed" ? "Posting " + p.position + " looks closed now" : "Posting " + p.position + " is open again");
   else if (p.kind === "prepare")
     toast(!p.rows ? "Nothing new and eligible" : p.created ? "Batch ready: " + plural(p.rows, "posting") + (p.carried ? ", " + p.carried + " carried over" : "") + (p.swept ? ", " + p.swept + " from the backlog" : "") : "Nothing new; the open batch stands");
   loadJobs(); refresh(true);
