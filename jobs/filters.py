@@ -239,6 +239,7 @@ def check(listing, exclusions=(), rules=None, company_key=None, role_match=None,
             "pending": "Suggested in an earlier batch, not yet applied",
             "defense": "Defense or clearance employer",
             "ineligible": "Checked before and found ineligible",
+            "permanent": "Not eligible at this company, whatever the role",
         }.get(kind, "Excluded")
         if hit.get("title") and kind in ("applied", "pending", "ineligible"):
             text += " (%s)" % hit["title"]

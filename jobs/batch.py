@@ -64,7 +64,7 @@ import tracker
 import workauth
 from store import APP_DIR
 
-from jobs import docxout, filters, letter, listings, pay, rank, skills, state, verify
+from jobs import caps, docxout, filters, letter, listings, pay, rank, skills, state, verify
 
 __all__ = [
     "DATA_DIR",
@@ -82,6 +82,7 @@ __all__ = [
     "skip",
     "close_batch",
     "keep_row",
+    "cap_states",
     "row_stance",
     "app_stances",
     "yellow_marks",
@@ -403,19 +404,28 @@ def _why(block):
 
 
 def _marks(conn):
-    """[{"company", "stance", "why", "text", "date", "app_id", "role"}]: what rejections say about whole
-    companies. Red ones are bans; a yellow one says the company would not sponsor, so its postings carry a
-    yellow chip until a posting of theirs says otherwise."""
-    return [{"company": tracker.app_company(a), "stance": b["stance"], "why": _why(b), "text": b["text"],
-             "date": b["date"], "app_id": a["id"], "role": tracker.app_role(a)} for a, b in _all_blocks(conn)]
+    """[{"company", "stance", "why", "text", "date", "app_id", "role", "source"}]: what is known about whole
+    companies. From rejections: red ones are bans, a yellow one says the company would not sponsor, so
+    its postings carry a yellow chip until a posting of theirs says otherwise. From the seed file's
+    permanent list: a company-wide rule he can never meet, red (source "cap")."""
+    out = [{"company": tracker.app_company(a), "stance": b["stance"], "why": _why(b), "text": b["text"],
+            "date": b["date"], "app_id": a["id"], "role": tracker.app_role(a), "source": "rejection"}
+           for a, b in _all_blocks(conn)]
+    for p in _caps(conn)[1]:
+        out.append({"company": p["company"], "stance": "red", "why": "a company-wide rule: %s" % (p["why"] or
+                    "not open to him"), "text": "", "date": "", "app_id": None, "role": "", "source": "cap"})
+    return out
 
 
 def _mark_findings(company, marks):
     out = []
     for m in marks:
         if tracker.same_company(m["company"], company):
-            label = ("on the do-not-apply list: " if m["stance"] == "red" else "would not sponsor: ") + m["why"]
-            out.append(_finding(m["stance"], "", m["text"], "rejection", label))
+            if m.get("source") == "cap":
+                label = "not eligible at this company: " + m["why"]
+            else:
+                label = ("on the do-not-apply list: " if m["stance"] == "red" else "would not sponsor: ") + m["why"]
+            out.append(_finding(m["stance"], "", m["text"], m.get("source") or "rejection", label))
     return out
 
 
@@ -435,6 +445,7 @@ def bans(conn=None):
 
     source  "seed" or "manual": an entry of kind `banned` in the exclusion table (the seed file, or one
             added by hand). app_id is None; the file is where it is changed.
+            "permanent": the seed file's permanent list (jobs/caps.py), a company-wide rule.
             "email", "posting" or "marked": worked out from a rejection (see tracker.work_auth_block;
             "marked" is its "manual"). app_id is the application to lift it on.
     text    the sentence relied on, from the email or the posting; "" when there is none to quote
@@ -445,6 +456,9 @@ def bans(conn=None):
             if e["kind"] == "banned" and not e["title"]:
                 out.append({"company": e["company"], "source": e["origin"], "why": e["note"] or "",
                             "text": "", "date": "", "app_id": None, "role": ""})
+        for p in _caps(conn)[1]:
+            out.append({"company": p["company"], "source": "permanent", "why": p["why"] or "a company-wide rule",
+                        "text": "", "date": "", "app_id": None, "role": ""})
     for a, block in _blocks(conn):
         out.append({"company": tracker.app_company(a),
                     "source": "marked" if block["source"] == "manual" else block["source"],
@@ -456,7 +470,7 @@ def bans(conn=None):
 
 def yellow_marks(conn=None):
     """The companies a rejection over sponsorship alone marked yellow (not banned), by name."""
-    out = [m for m in _marks(conn) if m["stance"] == "yellow"]
+    out = [m for m in _marks(conn) if m["stance"] == "yellow" and m["source"] == "rejection"]
     out.sort(key=lambda m: (m["company"].casefold(), m["app_id"]))
     return out
 
@@ -529,12 +543,59 @@ def closed_by_rejection():
     return sorted({tracker.app_company(a) for a, _ in _with_db(_blocks)})
 
 
-def _exclusions(conn):
+# ----------------------------------------------------------------------------
+# application caps: periodic pools and permanent rules (jobs/caps.py)
+# ----------------------------------------------------------------------------
+
+def _today(now=None):
+    """Today's date where he is. Caps count days, and his day is local."""
+    return datetime.date.fromtimestamp(int(now if now is not None else time.time()))
+
+
+def _application_dates():
+    """[(company, date applied)] for every application, whatever became of it: a rejected application
+    used its slot too."""
+    out = []
+    for a in tracker.load(APP_DIR)["apps"]:
+        company = tracker.app_company(a)
+        if company and company != "?":
+            out.append((company, tracker.derive(a)["applied"]))
+    return out
+
+
+def _caps(conn):
+    """(periodic, permanent) from the last good seed import; nothing without a database."""
+    return caps.parse(state.seed_caps(conn)) if conn is not None else ([], [])
+
+
+def cap_states(conn, now=None):
+    """{"periodic": [caps.periodic_state], "permanent": [{"company", "why"}]} as of `now` (epoch seconds;
+    default the clock), so the tab can say what is capped, how full, and until when."""
+    periodic, permanent = _caps(conn)
+    return {"periodic": caps.states(periodic, _application_dates(), _today(now), tracker.same_company),
+            "permanent": permanent}
+
+
+def _capped_now(conn, now=None):
+    """The periodic caps that are full today."""
+    return [c for c in cap_states(conn, now)["periodic"] if c["hidden"]]
+
+
+def _cap_for(company, capped):
+    return next((c for c in capped if any(tracker.same_company(company, n) for n in c["companies"])), None)
+
+
+def _exclusions(conn, now=None):
     """Everything a listing is checked against. The companies a red rejection closed come first, so a
-    posting hidden for that reason says so and not "already applied"; then state.exclusion_union."""
+    posting hidden for that reason says so and not "already applied"; then the full caps and the permanent
+    rules, then state.exclusion_union."""
     closed = [{"company": tracker.app_company(a), "title": None, "kind": "banned", "note": _why(block)}
               for a, block in _blocks(conn)]
-    return closed + state.exclusion_union(conn, applications=_applications())
+    capped = [{"company": name, "title": None, "kind": "capped", "note": c["text"]}
+              for c in _capped_now(conn, now) for name in c["companies"]]
+    permanent = [{"company": p["company"], "title": None, "kind": "permanent", "note": p["why"]}
+                 for p in _caps(conn)[1]]
+    return closed + capped + permanent + state.exclusion_union(conn, applications=_applications())
 
 
 # ----------------------------------------------------------------------------
@@ -662,10 +723,12 @@ def _view(conn, rows):
     And a Workday row whose posting has not been read yet gets the skills his resume gives on its own,
     so there is a list to type from before any page is fetched."""
     rows = _with_overlaps(conn, rows)
-    marks = _marks(conn)
+    marks, capped = _marks(conn), _capped_now(conn)
     profile = False                     # False: not loaded yet. None: there is no file.
     for r in rows:
         r["stance"] = row_stance(r, marks)
+        cap = _cap_for(r["company"], capped) if r["status"] == "shown" else None
+        r["capped"] = cap["text"] if cap else None
         r["workday"] = skills.is_workday(r["url"])
         if r["workday"] and r["status"] == "shown" and not (r["detail"] or {}).get("skills"):
             if profile is False:
@@ -752,25 +815,28 @@ def _is_closed(row):
 
 
 def _waiting_rows(rows):
-    """The rows still waiting on him: shown, not red (unless kept), not closed. These are what "N rows
-    open" counts and what a report covers."""
+    """The rows still waiting on him: shown, not red (unless kept), not at a full cap, not closed. These are
+    what "N rows open" counts and what a report covers."""
     return [r for r in rows if r["status"] == "shown" and not (r.get("stance") or {}).get("blocked")
-            and not _is_closed(r)]
+            and not r.get("capped") and not _is_closed(r)]
 
 
-def _retire_blocked(conn, batch, rows):
-    """Mark the red rows of `rows` skipped, keeping why on each. -> the positions retired."""
+def _retire_blocked(conn, batch, rows, now=None):
+    """Mark skipped the rows of `rows` he can no longer apply to: red ones (not kept) and ones at a company
+    whose cap filled up, keeping why on each for the search box. -> the positions retired."""
     if batch is None or not rows:
         return set()
-    marks = _marks(conn)
+    marks, capped = _marks(conn), _capped_now(conn, now)
     gone = {}
     for r in rows:
         st = row_stance(r, marks)
+        cap = _cap_for(r["company"], capped)
         if st["blocked"]:
-            gone[r["position"]] = st
-    for pos, st in gone.items():
-        state.set_row_detail(conn, batch["id"], pos, "retired",
-                             {"why": "not_eligible", "label": st["why"], "text": st["text"]})
+            gone[r["position"]] = {"why": "not_eligible", "label": st["why"], "text": st["text"]}
+        elif cap:
+            gone[r["position"]] = {"why": "capped", "label": cap["text"], "text": ""}
+    for pos, why in gone.items():
+        state.set_row_detail(conn, batch["id"], pos, "retired", why)
     if gone:
         state.mark(conn, batch["id"], sorted(gone), "skipped")
     return set(gone)
@@ -818,7 +884,7 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
     found_listings, feed = _load_listings(fetch, opener)
     state.sync_seen(conn, found_listings, now=now)
 
-    exclusions = _exclusions(conn)
+    exclusions = _exclusions(conn, now)
     ordered, dropped, swept_keys = _waiting(conn, found_listings, exclusions, now=now)
 
     current = state.open_batch(conn)
@@ -827,7 +893,7 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
     # went. One he kept by hand stays. The rest carry over as before, but only the open ones count toward
     # n: a closed posting (or one that may have closed) is carried along at the bottom without taking a
     # new posting's place.
-    out_red = _retire_blocked(conn, current, carried)
+    out_red = _retire_blocked(conn, current, carried, now)
     carried = [r for r in carried if r["position"] not in out_red]
     fresh = ordered[: max(0, n - len([r for r in carried if not _is_closed(r)]))]
 
@@ -890,7 +956,7 @@ def _empty_status(now):
             "letter_doc": letter_doc_path(),
             "seed_problem": _seed_problem(os.path.exists(SEED_PATH), False, False, None),
             "verifier": _verifier_name(), "key_name": KEY_NAME, "cutoff": None,
-            "cutoff_date": DEFAULT_CUTOFF, "sweep_floor": None, "bans": [], "marks": []}
+            "cutoff_date": DEFAULT_CUTOFF, "sweep_floor": None, "bans": [], "marks": [], "caps": []}
 
 
 def status(now=None):
@@ -920,7 +986,8 @@ def status(now=None):
             last_prepare=state.load_summary(conn), seed_age=seed,
             seed_stale=bool(seed and seed["days"] > SEED_STALE_DAYS),
             seed_imported=imported, seed_file=have_file, seed_problem=problem, cutoff=cutoff or None,
-            sweep_floor=state.sweep_floor(conn), bans=bans(conn), marks=yellow_marks(conn))
+            sweep_floor=state.sweep_floor(conn), bans=bans(conn), marks=yellow_marks(conn),
+            caps=cap_states(conn, now)["periodic"])
         if cutoff:
             out["cutoff_date"] = datetime.datetime.fromtimestamp(
                 cutoff, datetime.timezone.utc).date().isoformat()
@@ -938,8 +1005,9 @@ def unreported_count():
         b = state.open_batch(conn)
         if not b:
             return 0
-        marks = _marks(conn)
-        return len([r for r in _unreported(conn, b) if not _is_closed(r) and not row_stance(r, marks)["blocked"]])
+        marks, capped = _marks(conn), _capped_now(conn)
+        return len([r for r in _unreported(conn, b) if not _is_closed(r) and not row_stance(r, marks)["blocked"]
+                    and not _cap_for(r["company"], capped)])
     finally:
         conn.close()
 
@@ -984,7 +1052,7 @@ def report_through(conn, position):
     if not 1 <= position <= len(rows):
         raise ValueError("position %d is outside this batch (1-%d)" % (position, len(rows)))
 
-    marks = _marks(conn)
+    marks, capped = _marks(conn), _capped_now(conn)
     done, app_ids, passed = [], {}, []
     counted = already = 0
     daily = None
@@ -992,7 +1060,7 @@ def report_through(conn, position):
         for r in rows:
             if r["position"] > position or r["status"] != "shown":
                 continue
-            if _is_closed(r) or row_stance(r, marks)["blocked"]:
+            if _is_closed(r) or row_stance(r, marks)["blocked"] or _cap_for(r["company"], capped):
                 passed.append(r["position"])
                 continue
             res = report.report_applied(r["company"], r["title"], link=r["url"] or "")
@@ -1383,6 +1451,9 @@ def why_dropped(conn, company):
                 text = ("It was in batch %d at position %d and was taken out as not eligible: %s%s."
                         % (h["batch_id"], h["position"], retired.get("label") or "red",
                            (' ("%s")' % retired["text"]) if retired.get("text") else ""))
+            elif h["status"] == "skipped" and retired.get("why") == "capped":
+                text = ("It was in batch %d at position %d and was taken out when the company's cap filled (%s)."
+                        % (h["batch_id"], h["position"], retired.get("label") or "cap"))
             elif h["status"] == "skipped" and retired.get("why") == "closed":
                 text = ("It was in batch %d at position %d and was taken out because the posting closed (%s)."
                         % (h["batch_id"], h["position"], retired.get("label") or "checked"))

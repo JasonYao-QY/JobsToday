@@ -62,6 +62,7 @@ __all__ = [
     "list_exclusions",
     "import_exclusions",
     "seed_info",
+    "seed_caps",
     "exclusion_union",
     "get_verdict",
     "put_verdict",
@@ -535,8 +536,23 @@ def import_exclusions(conn, path, now=None):
             _meta_set(conn, "seed_taken", taken)
         else:
             conn.execute("DELETE FROM meta WHERE k='seed_taken'")
+        # The application caps travel with the seed (jobs/caps.py reads them). Kept here rather than read
+        # from the file each time for the same reason as the entries: an unreadable file lifts nothing.
+        caps = {"caps": data.get("caps") or [], "permanent": data.get("permanent") or []} \
+            if isinstance(data, dict) else {"caps": [], "permanent": []}
+        _meta_set(conn, "seed_caps", json.dumps(caps, sort_keys=True))
         _meta_set(conn, "seed_imported", now)
     return n
+
+
+def seed_caps(conn):
+    """{"caps": [...], "permanent": [...]} as the last good seed import had them (raw; jobs/caps.py parses)."""
+    raw = _meta_get(conn, "seed_caps")
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        data = {}
+    return {"caps": data.get("caps") or [], "permanent": data.get("permanent") or []}
 
 
 def _set_seed_unreadable(conn, when):

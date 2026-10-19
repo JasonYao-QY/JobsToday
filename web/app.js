@@ -552,7 +552,7 @@ function jobRow(r) {
     d.pay ? h("span", { class: "chip jpay" + (d.pay.source === "estimate" ? " est" : ""), title: d.pay.note }, d.pay.text) : null,
     r.resume ? h("span", { class: "chip", title: "Recommended resume" + (d.resume_why ? ": " + d.resume_why : "") }, r.resume) : null,
     d.backlog ? h("span", { class: "stage jst-backlog", title: "Posted before your cutoff; the backlog sweep let it in on its score" }, "Backlog") : null,
-    stanceChip(r.stance), state,
+    stanceChip(r.stance), r.capped && live ? h("span", { class: "stage jst-skipped", title: "This company's application cap is full" }, r.capped) : null, state,
     live && r.url ? h("button", { class: "btn primary", title: r.url, onclick: (e) => { e.stopPropagation(); call("open_url", r.url); } }, "Apply") : null);
 }
 
@@ -709,12 +709,17 @@ function renderJobs() {
   // Rows still to act on keep their order; red rows (not kept) are shown apart, below, because they leave
   // the batch at the next Prepare and do not count.
   const red = (r) => r.status === "shown" && r.stance && r.stance.blocked;
+  const capped = (r) => r.status === "shown" && !red(r) && !!r.capped;
   const add = (r) => { box.append(jobRow(r)); if (S.jOpen === r.position) box.append(jobDetail(r)); };
-  for (const r of j.rows) if (!red(r)) add(r);
-  const reds = j.rows.filter(red);
+  for (const r of j.rows) if (!red(r) && !capped(r)) add(r);
+  const reds = j.rows.filter(red), caps = j.rows.filter(capped);
   if (reds.length) {
     box.append(h("div", { class: "sect" }, "Not eligible: taken out at the next Prepare (" + reds.length + ")"));
     for (const r of reds) add(r);
+  }
+  if (caps.length) {
+    box.append(h("div", { class: "sect" }, "Company cap reached: taken out at the next Prepare (" + caps.length + ")"));
+    for (const r of caps) add(r);
   }
 }
 
@@ -726,10 +731,20 @@ function renderBans(j) {
   const names = new Set(list.map((b) => b.company.toLowerCase())).size;
   $("jBanSub").textContent = list.length ? plural(names, "company", "companies") : "";
   box.replaceChildren();
-  if (!list.length && !(j.marks || []).length) { box.append(h("div", { class: "empty" }, "Nobody is on it. A company is added when it rejects you over citizenship, a clearance or F-1 status.")); return; }
-  const label = { seed: "Seed file", manual: "By hand", email: "Rejection", posting: "Rejection", marked: "Marked" };
+  if (!list.length && !(j.marks || []).length && !(j.caps || []).length) { box.append(h("div", { class: "empty" }, "Nobody is on it. A company is added when it rejects you over citizenship, a clearance or F-1 status.")); return; }
+  const label = { seed: "Seed file", manual: "By hand", email: "Rejection", posting: "Rejection", marked: "Marked", permanent: "Permanent" };
   const tip = { seed: "From jobs-data/exclusions.seed.json. Edit the file to change it.", email: "The rejection email gives the reason.",
-    posting: "Rejected with nothing in between, and the posting would not sponsor. An inference: lift it if it is wrong.", marked: "You answered Yes on the application." };
+    posting: "Rejected with nothing in between, and the posting rules you out. An inference: lift it if it is wrong.", marked: "You answered Yes on the application.",
+    permanent: "A company-wide rule you can never meet, from the permanent list in jobs-data/exclusions.seed.json." };
+  const caps = j.caps || [];
+  if (caps.length) {
+    box.append(h("div", { class: "sect" }, "Application caps"));
+    for (const c of caps)
+      box.append(h("div", { class: "row jwhy" }, h("span", { class: "st" }, c.hidden ? "Full" : c.active ? "Open" : "Not in force"),
+        h("div", { class: "main-col" }, h("div", { class: "title selectable" }, c.name),
+          h("div", { class: "meta selectable" }, c.text.charAt(0).toUpperCase() + c.text.slice(1) + "."),
+          c.note ? h("div", { class: "meta selectable jquote" }, c.note) : null)));
+  }
   const marks = j.marks || [];
   if (marks.length) {
     box.append(h("div", { class: "sect" }, "Would not sponsor: still offered, shown yellow"));
@@ -738,8 +753,8 @@ function renderBans(j) {
         h("div", { class: "main-col" }, h("div", { class: "title selectable" }, m.company + (m.role ? "  ·  " + m.role : "")),
           h("div", { class: "meta selectable" }, m.why.charAt(0).toUpperCase() + m.why.slice(1) + "."),
           m.text ? h("div", { class: "meta selectable jquote" }, "“" + m.text + "”") : null)));
-    if (list.length) box.append(h("div", { class: "sect" }, "Do not apply"));
   }
+  if ((marks.length || caps.length) && list.length) box.append(h("div", { class: "sect" }, "Do not apply"));
   for (const b of list)
     box.append(h("div", { class: "row jwhy" }, h("span", { class: "st", title: tip[b.source] || "" }, label[b.source] || b.source),
       h("div", { class: "main-col" }, h("div", { class: "title selectable" }, b.company + (b.role ? "  ·  " + b.role : "")),
