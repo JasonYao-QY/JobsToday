@@ -25,7 +25,8 @@ import re
 import urllib.error
 import urllib.request
 
-__all__ = ["Writer", "problems", "load_profile", "PROFILE_NAME", "PROMPT_VERSION"]
+__all__ = ["Writer", "problems", "load_profile", "facts_for", "do_not_cite", "cited", "PROFILE_NAME",
+           "PROMPT_VERSION"]
 
 
 PROFILE_NAME = "resume.json"
@@ -51,15 +52,47 @@ _DASH = re.compile(r"[—–]|(?<!\w)--(?!\w)|\s--\s")
 _TRIAD = re.compile(r"[^.;!?\n]+,[^.;!?\n]+,\s+and\s+[^.;!?\n]+[.;!?]")
 
 
-def problems(text):
+def do_not_cite(profile):
+    """The resume file's do-not-cite list -> [{"id", "claim", "why", "instead", "patterns": [compiled]}].
+
+    Claims a letter must never make even though a resume line says them: a figure he has not confirmed, a
+    library the project did not use. They stay in the resume file verbatim (the resumes still say them), and
+    are kept out of letters here, twice: the prompt names them, and problems() checks the draft for them.
+    An entry whose patterns do not compile is kept by name with no patterns rather than dropped silently.
+    """
+    out = []
+    for e in (profile or {}).get("do_not_cite") or []:
+        if not isinstance(e, dict) or not e.get("claim"):
+            continue
+        pats = []
+        for p in e.get("patterns") or []:
+            try:
+                pats.append(re.compile(p, re.I))
+            except (re.error, TypeError):
+                pass
+        out.append({"id": e.get("id") or e["claim"], "claim": e["claim"], "why": e.get("why") or "",
+                    "instead": e.get("instead") or "", "patterns": pats})
+    return out
+
+
+def cited(text, avoid):
+    """The do-not-cite entries (see do_not_cite) that `text` makes, in list order."""
+    t = text or ""
+    return [e for e in avoid or () if any(p.search(t) for p in e["patterns"])]
+
+
+def problems(text, avoid=()):
     """Everything about a draft that breaks his house style -> list of short strings; empty means clean.
 
     Deliberately mechanical. It cannot judge whether the letter is any good, only whether it carries the
     marks he always removes, which is the part a model will reproduce unless something checks.
+    `avoid` is do_not_cite(profile): a draft that makes one of those claims is a problem too.
     """
     out = []
     t = text or ""
     low = t.lower()
+    for e in cited(t, avoid):
+        out.append("cites something on the do-not-cite list: %s" % e["claim"])
     if _DASH.search(t):
         out.append("em dash, en dash or double hyphen used instead of rewriting the clause")
     hits = sorted({p for p in STOCK if p in low})
@@ -78,8 +111,9 @@ def problems(text):
 def load_profile(path):
     """The resume facts -> dict, or None when the file is missing or unusable.
 
-    Shape: {"name": str, "shared": [str], "variants": {"SWE": [str], ...}}. `shared` is what every variant
-    carries (education, dates, the roles themselves); `variants` is what distinguishes them.
+    Shape: {"name": str, "shared": [str], "variants": {"SWE": [str], ...}, "do_not_cite": [...]}. `shared` is
+    what every variant carries (contact, education, the roles on every variant, availability); `variants` is
+    each variant's own lines, verbatim (jobs/resume.py builds the file from the resume specs).
     """
     try:
         with open(path, encoding="utf-8") as f:
@@ -190,6 +224,7 @@ class Writer(object):
         if not facts:
             out["error"] = "no resume facts for variant %r" % variant
             return out
+        avoid = do_not_cite(profile)
 
         posting = (posting_text or "").strip()
         # Job boards refuse a plain fetch often enough that this is the normal degraded case, not an edge
@@ -200,16 +235,20 @@ class Writer(object):
             "company name and the role title only. Do not describe what the company does, what its "
             "product or scale is like, or what the posting says: say why this kind of role suits him "
             "instead. Nothing in the letter may claim to come from the posting.")
+        never = "".join("\n- %s%s%s" % (e["claim"], " (%s)" % e["why"] if e["why"] else "",
+                                         " %s" % e["instead"] if e["instead"] else "") for e in avoid)
         user = (
             "Company: %s\nRole: %s\nLocation: %s\nPosting URL: %s\n\n"
-            "Resume he is sending (variant %s). Every claim must come from this list:\n%s\n\n%s"
+            "Resume he is sending (variant %s). Every claim must come from this list:\n%s\n\n%s%s"
             % (entry.get("company") or "", entry.get("title") or "", entry.get("city") or "",
                entry.get("url") or "", variant,
-               "\n".join("- " + f for f in facts), tail))
+               "\n".join("- " + f for f in facts),
+               ("Never cite any of these, even where a resume line above says them:%s\n\n" % never) if never else "",
+               tail))
         messages = [{"role": "user", "content": user}]
         try:
             text = self._ask(messages)
-            bad = problems(text)
+            bad = problems(text, avoid)
             if bad and text:
                 out["retried"] = True
                 messages += [
@@ -228,5 +267,5 @@ class Writer(object):
 
         out["text"] = text
         out["words"] = len(text.split())
-        out["problems"] = problems(text)
+        out["problems"] = problems(text, avoid)
         return out
