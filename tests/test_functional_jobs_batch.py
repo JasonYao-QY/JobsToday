@@ -700,8 +700,8 @@ class Letters(BatchTest):
         self.assertEqual(out["error"], None)
         self.assertTrue(out["text"].startswith("Dear Hiring Team,"))
         user = seen["messages"][0]["content"]
-        self.assertIn("Initech: F1 0.91", user)
-        self.assertNotIn("AUC +9%", user)              # not the variant this row is sending
+        self.assertLess(user.index("Initech: F1 0.91"), user.index("Backup facts"))
+        self.assertGreater(user.index("AUC +9%"), user.index("Backup facts"))    # another variant's: backup only
         self.assertIn("posting body", user)
         # and it is stored on the row, so it survives a reread and a carry-over
         row = batch.status(now=NOW)["rows"][0]
@@ -767,7 +767,7 @@ class Letters(BatchTest):
         self.assertFalse(os.path.exists(doc))
 
     def test_the_document_path_is_a_setting(self):
-        self.assertTrue(batch.letter_doc_path().endswith("Documents/Cover Letter.docx"))
+        self.assertTrue(batch.letter_doc_path().endswith("Documents/applications/Cover Letter.docx"))
         os.environ["TODAY_LETTER_DOC"] = "~/elsewhere/x.docx"
         self.addCleanup(os.environ.pop, "TODAY_LETTER_DOC", None)
         self.assertTrue(batch.letter_doc_path().endswith("/elsewhere/x.docx"))

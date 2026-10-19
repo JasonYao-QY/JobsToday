@@ -19,6 +19,7 @@ failure leaves the old file exactly as it was.
 import os
 import re
 import shutil
+import stat
 import tempfile
 import zipfile
 
@@ -90,7 +91,13 @@ def write(path, text):
     paragraphs = paragraphs_of(text)
     path = os.path.expanduser(path)
     folder = os.path.dirname(os.path.abspath(path)) or "."
-    if not os.path.isdir(folder):
+    # os.stat rather than os.path.isdir: isdir says False when macOS refuses to look, and "no folder" is
+    # the wrong thing to tell him then. A refusal is a PermissionError, and it is the caller's to explain.
+    try:
+        st = os.stat(folder)
+    except FileNotFoundError:
+        raise ValueError("no folder %s" % folder)
+    if not stat.S_ISDIR(st.st_mode):
         raise ValueError("no folder %s" % folder)
 
     parts = None

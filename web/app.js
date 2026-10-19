@@ -530,6 +530,14 @@ function jobFacts(j) {
     stale: ["warn", "The exclusion seed is from " + (j.seed_age || {}).taken + " (" + (j.seed_age || {}).days + " days old). Replace jobs-data/exclusions.seed.json with a fresh copy and press Prepare."],
   }[j.seed_problem];
   if (seedLine) out.push(seedLine);
+  // Whether "Save to" can write the letter file is worked out in jobs/batch.py (letter_file).
+  const lf = j.letter_file;
+  if (lf && j.letter_key && j.letter_profile) {
+    const where = (lf.path || "").replace(/^\/Users\/[^/]+/, "~");
+    if (lf.state === "ready") out.push(["", "Letter file: ready (" + where + ")."]);
+    else if (lf.state === "blocked") out.push(["warn", "Letter file: blocked by macOS. " + lf.text]);
+    else out.push(["", "Letter file: missing (" + where + "): " + lf.text + "."]);
+  }
   return out;
 }
 
@@ -655,13 +663,17 @@ function letterBlock(r, d) {
       onclick: async (e) => {
         e.stopPropagation();
         const w = await call("jobs_letter_save", r.position);
-        if (w) { toast("Written to " + docName); loadJobs(); }
+        if (w) { if (w.saved) toast("Written to " + docName); else toast("Not written to " + docName + "; a copy is in letters/", true, 6000); loadJobs(); }
       } }, "Save to " + docName) : null,
     h("span", { class: "meta" }, (L.variant || "") + " resume · " + plural(L.words || 0, "word")
       + (L.retried ? " · rewritten once" : "")
-      + (L.saved_to ? " · written to " + docName : "")))];
+      + (L.saved_to ? " · written to " + docName : L.saved_copy ? " · copy in letters/" : "")))];
   if (L.error) bits.push(h("div", { class: "err selectable" }, L.error));
+  if (L.save_problem) bits.push(h("div", { class: "warn selectable" }, L.save_problem));
   for (const p of L.problems || []) bits.push(h("div", { class: "warn selectable" }, "Still reads wrong: " + p));
+  // Which experiences the model picked before writing, and why; his to disagree with.
+  if ((L.picks || []).length)
+    bits.push(h("div", { class: "meta selectable" }, "Leads with: " + L.picks.map((p) => p.experience + (p.why ? " (" + p.why.replace(/\.$/, "") + ")" : "")).join("; ") + "."));
   if (L.text) bits.push(h("div", { class: "jletter selectable" }, L.text));
   return h("div", {}, bits);
 }

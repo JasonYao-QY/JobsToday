@@ -1,45 +1,188 @@
-"""Unit: jobs/letter.py -- the house-style check and the prompt, with no network.
+# -*- coding: utf-8 -*-
+"""jobs/letter.py: the house-style checks, reading the model's answer, and what the prompt carries.
 
-`problems()` is the part worth pinning: it is what makes the writer rewrite, and it encodes the rules he
-keeps repeating (no dashes standing in for clauses, no stock openers, no three-item rhythm).
+problems() is what decides whether a draft goes back for a rewrite, so each tell he strikes out of drafts
+is pinned here, along with a letter that has none. The model is a fake transport: no key, no network.
+Every person, company and number is invented.
 """
+import json
 import os
-import tempfile
+import sys
 import unittest
 
-os.environ.setdefault("TODAY_HOME", tempfile.mkdtemp(prefix="today-unit-"))
-import tests._support  # noqa: E402,F401
-from jobs import letter  # noqa: E402
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
-GOOD = (
-    "Dear Hiring Team,\n\n"
-    "I am applying for the Software Engineer Intern role at Norvia. At Initech I rebuilt a parcel-sorting "
-    "quality pipeline and tuned its metrics to an F1 of 0.91 over a 40,000 item corpus. The part I "
-    "found most useful was tracking down a scanner calibration bug that nobody had isolated; the fix "
-    "moved accuracy from 0.61 to 0.88.\n\n"
-    "Before that I spent a summer at Globex building a forecast over a year of shipment logs and a demand "
-    "model that cut stockouts by nine percent. Your posting asks for someone comfortable moving between "
-    "data work and service code, which is most of what those two jobs were.\n\n"
-    "The posting mentions reconciling data that arrives from several systems at different times. That was "
-    "the awkward part of the Hooli work: I rebuilt an internal shared billing portal where the same "
-    "transaction showed up from three sources, and most of the effort went into deciding which one to "
-    "trust rather than into the interface on top. I expect your version of that problem is larger, but it "
-    "is the kind of thing I like being handed.\n\n"
-    "I am in the first year of the Master of Computer Science at Analytica and finish in "
-    "May 2028, so I am available for the full summer. I would be glad to talk.\n\n"
-    "Qingyuan Yao\n")
+from jobs import letter             # noqa: E402
+
+CLEAN = """Dear Hiring Team,
+
+Last summer a sorting line I was checking kept sending about one parcel in twelve to the wrong bin.
+Everyone assumed the scanner was at fault. I traced it to a units mix-up in a shared label service that had
+never been tested, shipped the fix, and compared it line by line with a hand count. Misroutes fell from 8.3
+to 0.4 percent. Your posting describes catching bad data before it reaches a model, which is the part of
+that summer I liked most.
+
+Most of my time there went into measurement. A per-stage error study showed which step of the line caused
+which share of the misroutes, and a seeded harness let anyone rerun a number and get the same answer.
+Arguments about the line got short once that existed, and the team started asking for the harness on
+projects that had nothing to do with parcels. That reuse is what I would want my work on your team to earn
+as well.
+
+Earlier, on a small lending team, the work was explaining month-to-month score changes, so partner banks
+could see why a score moved. A score nobody can read is one nobody uses, however good it looks on a chart.
+
+Options data is new to me, and your desk's conventions would be too. Learning from documentation and from
+the people nearby is something I do quickly, and my first week usually has more questions than any after it.
+
+My program finishes in May 2028, and the full summer 2027 term is open for this internship. Thank you for
+reading; I would be glad to talk.
+
+Best,
+Qingyuan Yao"""
 
 
-class Problems(unittest.TestCase):
-    def test_a_clean_draft_has_none(self):
-        self.assertEqual(letter.problems(GOOD), [])
+def swap(old, new, text=CLEAN):
+    assert old in text, old
+    return text.replace(old, new)
+
+
+class HouseStyle(unittest.TestCase):
+
+    def test_a_plain_letter_has_no_problems(self):
+        self.assertEqual(letter.problems(CLEAN), [])
+
+    def test_each_tell_is_named(self):
+        cases = [
+            (swap("which is the part of\nthat summer I liked most.",
+                  "and I'm drawn to that kind of work."), "stock phrasing"),
+            (swap("Most of my time", "Moreover, most of my time"), "Moreover, Furthermore or Additionally"),
+            (swap("Arguments about the line got short", "Who wants long arguments? They got short"),
+             "rhetorical question"),
+            (swap("Misroutes fell from", "The result: misroutes fell from"), "colon"),
+            (swap("A score nobody can read", "It was not just a model but a product, and a score nobody can read"),
+             "not just"),
+            (swap("Everyone assumed the scanner was at fault.", "I checked it. I doubted it. I opened it."),
+             'three or more sentences in a row starting with "I"'),
+            (swap("shipped the fix,", "shipped the fix — then"), "dash"),
+            (swap("Best,\nQingyuan Yao", "Best,\nQY"), 'not signed "Qingyuan Yao"'),
+            (swap("Dear Hiring Team,\n\n", ""), 'no "Dear ...," line'),
+        ]
+        for text, want in cases:
+            with self.subTest(want=want):
+                found = letter.problems(text)
+                self.assertTrue(any(want in p for p in found), found)
+
+    def test_the_new_stock_words_are_whole_words(self):
+        for word in ("robust", "dynamic", "seamless", "keen", "honed", "showcase", "spearheaded", "thrive",
+                     "invaluable", "testament", "resonates", "eager to", "at the intersection of"):
+            with self.subTest(word=word):
+                text = swap("A score nobody can read", "It felt %s. A score nobody can read" % word)
+                self.assertTrue([p for p in letter.problems(text) if word in p], word)
+        # A longer word that contains one is not that word.
+        text = swap("A score nobody can read", "We tested robustness and dynamics. A score nobody can read")
+        self.assertFalse([p for p in letter.problems(text) if "stock" in p])
+
+    def test_a_closing_that_restates_the_opening(self):
+        text = swap("My program finishes in May 2028, and the full summer 2027 term is open for this internship. "
+                    "Thank you for\nreading; I would be glad to talk.",
+                    "A sorting line sending parcels to the wrong bin, traced to a units mix-up in a shared label "
+                    "service that had never been tested, is the kind of data problem I want.")
+        self.assertIn("the closing restates the opening", letter.problems(text))
+
+    def test_length_counts_the_body_only(self):
+        short = "Dear Hiring Team,\n\nI build things.\n\nBest,\nQingyuan Yao"
+        self.assertTrue(any(p.startswith("too short at 3 words") for p in letter.problems(short)))
+        long_ = swap("I would be glad to talk.", "I would be glad to talk. " + "More words here. " * 40)
+        self.assertTrue(any(p.startswith("too long") for p in letter.problems(long_)))
+
+    def test_the_do_not_cite_list_is_checked(self):
+        avoid = letter.do_not_cite({"do_not_cite": [{"id": "acc", "claim": "The 99.9% figure",
+                                                     "patterns": [r"99\.9"]}]})
+        text = swap("fell from 8.3\nto 0.4 percent", "fell by 99.9%")
+        self.assertIn("cites something on the do-not-cite list: The 99.9% figure", letter.problems(text, avoid))
+
+
+class TheAnswer(unittest.TestCase):
+
+    def test_json_with_picks(self):
+        raw = json.dumps({"picks": [{"experience": "label fix", "why": "same kind of data problem."}],
+                          "letter": "Dear Hiring Team,\n\nHello.\n\nQingyuan Yao"})
+        text, picks = letter.parse_answer(raw)
+        self.assertTrue(text.startswith("Dear Hiring Team,"))
+        self.assertEqual(picks, [{"experience": "label fix", "why": "same kind of data problem."}])
+
+    def test_a_fenced_answer_and_a_plain_one(self):
+        fenced = "```json\n" + json.dumps({"picks": [], "letter": "Dear X,\n\nHi.\n\nQingyuan Yao"}) + "\n```"
+        self.assertEqual(letter.parse_answer(fenced), ("Dear X,\n\nHi.\n\nQingyuan Yao", []))
+        self.assertEqual(letter.parse_answer("Dear X,\n\nJust a letter."), ("Dear X,\n\nJust a letter.", []))
+
+
+PROFILE = {
+    "shared": ["Ada Lovelace | ada@example.test", "Availability: summer 2027"],
+    "variants": {
+        "Data": ["Engine Works: ran a per-stage error study on the sorting line",
+                 "Credit Co: explained month-to-month score changes for partner banks"],
+        "SWE": ["Engine Works: ran a per-stage error study on the sorting line",
+                "Project Note G: computed Bernoulli numbers for the Analytical Engine"],
+    },
+    "do_not_cite": [{"id": "gpa", "claim": "Any GPA figure", "patterns": [r"\bGPA\b"]}],
+}
+
+
+class TheWriter(unittest.TestCase):
+
+    def run_writer(self, answers):
+        sent = []
+
+        def transport(payload):
+            sent.append(payload)
+            return {"content": [{"type": "text", "text": answers[min(len(sent), len(answers)) - 1]}]}
+        out = letter.Writer("test-key", transport=transport).write(
+            {"company": "Globex", "title": "Data Scientist Intern", "city": "NYC", "url": "https://example.test/1"},
+            "We want someone who checks data before it reaches a model.", PROFILE, "Data")
+        return out, sent
+
+    def test_the_prompt_carries_the_resume_first_then_the_backup_then_the_do_not_cite_list(self):
+        out, sent = self.run_writer([json.dumps({"picks": [{"experience": "error study", "why": "same work."}],
+                                                 "letter": CLEAN})])
+        user = sent[0]["messages"][0]["content"]
+        self.assertLess(user.index("explained month-to-month score changes"), user.index("Backup facts"))
+        self.assertIn("Project Note G: computed Bernoulli numbers", user.split("Backup facts", 1)[1])
+        self.assertEqual(user.count("ran a per-stage error study"), 1)        # not repeated as backup
+        self.assertIn("Any GPA figure", user)
+        self.assertEqual(sent[0]["model"], "claude-opus-5-5")
+        self.assertGreaterEqual(sent[0]["max_tokens"], 8000)       # room to think and still finish
+        self.assertEqual((out["problems"], out["retried"], out["prompt"]), ([], False, 2))
+        self.assertEqual(out["picks"], [{"experience": "error study", "why": "same work."}])
+        self.assertEqual(out["text"], CLEAN)
+
+    def test_a_draft_with_problems_goes_back_once_and_the_second_is_kept(self):
+        bad = swap("Most of my time", "Moreover, most of my time")
+        out, sent = self.run_writer([json.dumps({"picks": [], "letter": bad}),
+                                     json.dumps({"picks": [{"experience": "x", "why": "y"}], "letter": CLEAN})])
+        self.assertEqual(len(sent), 2)
+        self.assertIn("Moreover, Furthermore or Additionally", sent[1]["messages"][-1]["content"])
+        self.assertTrue(out["retried"])
+        self.assertEqual((out["text"], out["problems"]), (CLEAN, []))
+
+
+def body_with(extra):
+    """CLEAN with `extra` added to its last paragraph, so the signature stays the last line."""
+    return swap("I would be glad to talk.", "I would be glad to talk. " + extra)
+
+
+class MoreTells(unittest.TestCase):
+    """The first version of these checks, kept: every dash a clause hides behind, the stock openers, and the
+    three-item rhythm, which is a tell when it repeats and ordinary writing when it does not."""
 
     def test_dashes_standing_in_for_a_clause(self):
         for bad in ["I built the pipeline — it worked well — and shipped it.",
                     "I built the pipeline -- it worked well.",
                     "the fix – a one line change – held up"]:
             with self.subTest(bad=bad):
-                self.assertIn("dash", " ".join(letter.problems(GOOD.replace("I would be glad to talk.", bad))))
+                self.assertIn("dash", " ".join(letter.problems(body_with(bad))))
 
     def test_stock_openers_and_filler(self):
         for bad in ["I am excited to apply for this role.",
@@ -47,21 +190,23 @@ class Problems(unittest.TestCase):
                     "I am deeply passionate about distributed systems.",
                     "My background aligns perfectly with your needs."]:
             with self.subTest(bad=bad):
-                self.assertTrue(any("stock" in p for p in letter.problems(GOOD + bad)))
+                self.assertTrue(any("stock" in p for p in letter.problems(body_with(bad))))
 
     def test_three_item_parallel_rhythm(self):
-        triads = (" I have worked on data pipelines, model training, and evaluation harnesses."
-                  " I care about correctness, clarity, and speed."
-                  " The work spanned research, engineering, and operations.")
-        self.assertTrue(any("parallel" in p for p in letter.problems(GOOD + triads)))
+        triads = ("We worked on data pipelines, model training, and evaluation harnesses. "
+                  "The team cared about correctness, clarity, and speed. "
+                  "The work spanned research, engineering, and operations.")
+        self.assertTrue(any("parallel" in p for p in letter.problems(body_with(triads))))
 
-    def test_one_list_is_allowed(self):
-        """A single enumeration is ordinary writing. It is the repeated rhythm that reads as generated."""
-        self.assertEqual(letter.problems(GOOD + " I used Python, Go, and SQL there."), [])
+    def test_one_list_is_allowed_and_a_second_is_not(self):
+        # CLEAN has one already ("traced it ..., shipped the fix, and compared it ..."), which is fine.
+        self.assertEqual(letter.problems(CLEAN), [])
+        self.assertTrue(any("parallel" in p for p in letter.problems(body_with("Python, Go, and SQL were the "
+                                                                              "tools there."))))
 
-    def test_length(self):
-        self.assertTrue(any("short" in p for p in letter.problems("Dear Hiring Team, I would like the job.")))
-        self.assertTrue(any("long" in p for p in letter.problems(GOOD + (" word" * 500))))
+
+def json_of(x):
+    return json.dumps(x)
 
 
 class Prompting(unittest.TestCase):
@@ -71,20 +216,19 @@ class Prompting(unittest.TestCase):
         self.entry = {"company": "Norvia", "title": "Software Engineer Intern", "city": "NYC",
                       "url": "https://example.com/j"}
 
-    def test_only_the_chosen_variant_reaches_the_prompt(self):
-        """A letter may not claim anything the resume he is actually sending does not say."""
-        w = letter.Writer("k", transport=lambda p: {"content": [{"type": "text", "text": GOOD}]})
+    def test_the_chosen_variant_leads_and_the_others_are_only_backup(self):
+        """A letter is built on the resume he is actually sending; the other variants are there to fill a gap."""
         seen = {}
-        w._transport = lambda p: seen.update(p) or {"content": [{"type": "text", "text": GOOD}]}
+        w = letter.Writer("k", transport=lambda p: seen.update(p) or {"content": [{"type": "text", "text": CLEAN}]})
         w.write(self.entry, "posting text", self.profile, "SWE")
         user = seen["messages"][0]["content"]
-        self.assertIn("Initech: F1 0.91", user)
-        self.assertNotIn("AUC +9%", user)
+        self.assertLess(user.index("Initech: F1 0.91"), user.index("Backup facts"))
+        self.assertGreater(user.index("AUC +9%"), user.index("Backup facts"))
         self.assertIn("Analytica MS, May 2028", user)
         self.assertIn("Norvia", user)
 
     def test_an_unclean_draft_is_sent_back_once(self):
-        drafts = ["Dear Team, I am excited to apply — truly. " + ("word " * 200), GOOD]
+        drafts = ["Dear Team, I am excited to apply — truly. " + ("word " * 200), CLEAN]
         calls = []
 
         def transport(payload):
@@ -95,7 +239,7 @@ class Prompting(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertTrue(out["retried"])
         self.assertEqual(out["problems"], [])
-        self.assertEqual(out["text"], GOOD.strip())
+        self.assertEqual(out["text"], CLEAN.strip())
         # the second attempt is told what was wrong with the first
         self.assertIn("dash", json_of(calls[1]))
 
@@ -107,7 +251,7 @@ class Prompting(unittest.TestCase):
         self.assertTrue(out["text"])            # still handed over; he can edit it
 
     def test_the_key_never_leaves(self):
-        w = letter.Writer("sk-ant-secret", transport=lambda p: {"content": [{"type": "text", "text": GOOD}]})
+        w = letter.Writer("sk-ant-secret", transport=lambda p: {"content": [{"type": "text", "text": CLEAN}]})
         out = w.write(self.entry, "posting", self.profile, "SWE")
         self.assertNotIn("sk-ant-secret", repr(w) + json_of(out))
 
@@ -117,11 +261,6 @@ class Prompting(unittest.TestCase):
         out = letter.Writer("k", transport=boom).write(self.entry, "posting", self.profile, "SWE")
         self.assertIn("no network", out["error"])
         self.assertEqual(out["text"], "")
-
-
-def json_of(x):
-    import json
-    return json.dumps(x)
 
 
 class ApiErrors(unittest.TestCase):
@@ -166,7 +305,7 @@ class WithoutThePosting(unittest.TestCase):
     def _prompt_for(self, posting):
         seen = {}
         w = letter.Writer("k", transport=lambda p: seen.update(p) or {
-            "content": [{"type": "text", "text": GOOD}]})
+            "content": [{"type": "text", "text": CLEAN}]})
         w.write({"company": "Pinterest", "title": "Software Engineer Intern", "city": "SF"},
                 posting, {"shared": ["Analytica MS"], "variants": {"SWE": ["Initech: F1 0.91"]}}, "SWE")
         return seen["messages"][0]["content"]
@@ -180,3 +319,7 @@ class WithoutThePosting(unittest.TestCase):
         user = self._prompt_for("")
         self.assertIn("could not be read", user)
         self.assertIn("do not describe what the company does", user.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

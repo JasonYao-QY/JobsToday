@@ -53,7 +53,10 @@ class JobsHomeTest(unittest.TestCase):
         for name, value in [("APP_DIR", self.home), ("DATA_DIR", data), ("CACHE_DIR", cache),
                             ("DB_PATH", os.path.join(data, "jobs.db")),
                             ("SEED_PATH", os.path.join(data, "exclusions.seed.json")),
-                            ("PROFILE_PATH", os.path.join(data, "resume.json"))]:
+                            ("PROFILE_PATH", os.path.join(data, "resume.json")),
+                            ("LETTERS_DIR", os.path.join(self.home, "letters")),
+                            ("DEFAULT_LETTER_DOC", os.path.join(self.home, "Documents", "applications",
+                                                                "Cover Letter.docx"))]:
             p = mock.patch.object(batch, name, value)
             p.start()
             self.addCleanup(p.stop)

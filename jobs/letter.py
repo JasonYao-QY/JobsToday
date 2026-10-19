@@ -1,40 +1,49 @@
 # -*- coding: utf-8 -*-
-"""Cover letters: one posting, plus the facts on the resume he is actually sending, in his own voice.
+"""Cover letters: one posting, plus the facts on his resumes, in his own voice.
 
-Public: Writer, problems, load_profile, PROFILE_NAME.
+Public: Writer, problems, load_profile, facts_for, backup_facts, do_not_cite, cited, PROFILE_NAME,
+PROMPT_VERSION.
 
 Two things make this different from asking a chat window for a cover letter.
 
-It is grounded. The prompt carries only the bullets from the one resume variant the ranker chose for this
-row, so the letter cannot claim a project that is not on the page the reader is holding. The variant's
-own contents come from a file he keeps beside the exclusion seed; without it there is nothing to ground
-on and the writer refuses rather than inventing a career.
+It is grounded. The prompt carries the facts on the resume variant the ranker chose for this row first,
+and his other variants' facts as backup, all verbatim from the file he keeps beside the exclusion seed
+(jobs/resume.py builds it from his resume specs). Without the file there is nothing to ground on and the
+writer refuses rather than inventing a career. The model is asked to pick the one or two experiences
+closest to this posting before it writes, and to say why each relates; the picks travel with the draft.
 
 It is checked. `problems()` is a plain function over the finished text that looks for the things he keeps
-striking out of drafts: dashes standing in for clauses, stock openers, and the three-item rhythm that
-reads as machine-written. A draft that trips it is sent back once with the list attached, and whatever
-comes back is handed over either way, with the remaining problems named, because a draft he can edit
-beats a spinner.
+striking out of drafts: dashes standing in for clauses, stock phrases, rhetorical questions, colon
+reveals, three sentences in a row that start with "I", a close that repeats the opening, and anything on
+his do-not-cite list. A draft that trips it is sent back once with the list attached, and whatever comes
+back is handed over either way, with the remaining problems named, because a draft he can edit beats a
+spinner.
 
 No key handling lives here: the caller passes one in, exactly as it does for verify.LLMVerifier.
 """
 
 import json
-import os
 import re
 import urllib.error
 import urllib.request
 
-__all__ = ["Writer", "problems", "load_profile", "facts_for", "do_not_cite", "cited", "PROFILE_NAME",
-           "PROMPT_VERSION"]
+__all__ = ["Writer", "problems", "load_profile", "facts_for", "backup_facts", "do_not_cite", "cited",
+           "PROFILE_NAME", "PROMPT_VERSION", "MODEL"]
 
 
 PROFILE_NAME = "resume.json"
-PROMPT_VERSION = 1
+# 2 (2026-10-19): pick the closest experiences first, open with one as a short story, backup facts from
+# the other variants, the longer list of tells, and a JSON answer that carries the picks.
+PROMPT_VERSION = 2
+# Checked 2026-10-19 against Anthropic's model status table: claude-opus-5 is still active (retirement not
+# before July 2027), but claude-opus-5-5 is the current Opus, so letters use it.
+MODEL = "claude-opus-5-5"
 
-MIN_WORDS, MAX_WORDS = 150, 420
+# The letter body (without the "Dear ...," line and the signature), in words.
+MIN_WORDS, MAX_WORDS = 250, 350
 
-# Phrases that announce a machine wrote it. Lowercase, matched as substrings.
+# Phrases that announce a machine wrote it. Lowercase; matched as whole words, so "robust" does not
+# catch "robustness" and "keen" does not catch "keener".
 STOCK = (
     "i am excited to", "i'm excited to", "excited to apply", "thrilled to",
     "i am writing to express", "i am writing to apply", "writing to express my interest",
@@ -45,11 +54,28 @@ STOCK = (
     "cutting-edge", "state-of-the-art", "fast-paced environment",
     "i would welcome the opportunity", "thank you for your time and consideration",
     "it is worth noting", "needless to say", "last but not least",
+    # added 2026-10-19
+    "i'm drawn to", "i am drawn to", "drawn to", "resonates", "resonated", "resonate",
+    "at the intersection of", "eager to", "honed", "showcase", "showcased", "showcasing",
+    "spearheaded", "spearheading", "seamless", "seamlessly", "robust", "dynamic", "thrive", "thrived",
+    "thriving", "invaluable", "testament", "keen",
 )
+_STOCK = [(p, re.compile(r"(?<![a-z'])%s(?![a-z])" % re.escape(p))) for p in STOCK]
 
 _DASH = re.compile(r"[—–]|(?<!\w)--(?!\w)|\s--\s")
 # "a, b, and c" inside one sentence: ordinary once, a tic when it keeps happening.
 _TRIAD = re.compile(r"[^.;!?\n]+,[^.;!?\n]+,\s+and\s+[^.;!?\n]+[.;!?]")
+_NOT_JUST = re.compile(r"\bnot (?:just|merely|simply)\b[^.!?\n]{0,80}?\bbut\b|\bnot only\b[^.!?\n]{0,100}?\bbut also\b",
+                       re.I)
+_CONNECTIVE = re.compile(r"^(?:moreover|furthermore|additionally)\b", re.I)
+# A colon inside a sentence, setting up what follows ("The result: a 76% drop."). Not a time ("9:30").
+_COLON = re.compile(r"(?<=[A-Za-z)\]\"'])\s?:\s+\S")
+_SENTENCE = re.compile(r"[^.!?\n]+[.!?]*")
+_SIGN_OFF = re.compile(r"^(?:best|best regards|regards|sincerely|thank you|thanks|warmly|cheers)[,.!]?$", re.I)
+_WORD = re.compile(r"[a-z][a-z']{3,}")
+_COMMON = set("""that this with have from they their there them then than what when where which while your
+about would could should into also just over more most such very been being were will them these those
+team work role here because only each other both some many much even ever make made like well""".split())
 
 
 def do_not_cite(profile):
@@ -81,6 +107,46 @@ def cited(text, avoid):
     return [e for e in avoid or () if any(p.search(t) for p in e["patterns"])]
 
 
+def _parts(text):
+    """(salutation, body paragraphs, sign-off lines) of a letter. The salutation is a first line that starts
+    "Dear"; the sign-off is the run of short closing lines at the end ("Best,", the name)."""
+    paras = [p.strip() for p in re.split(r"\n\s*\n", (text or "").strip()) if p.strip()]
+    lines = [l.strip() for p in paras for l in p.split("\n") if l.strip()]
+    salutation = lines[0] if lines and lines[0].lower().startswith("dear ") else ""
+    if salutation:
+        first = paras[0].split("\n", 1)
+        paras[0:1] = [first[1].strip()] if len(first) > 1 and first[1].strip() else []
+    sign = []
+    while paras:
+        tail = paras[-1].split("\n")
+        if all(_SIGN_OFF.match(l.strip()) or (len(l.split()) <= 3 and not l.strip().endswith(".")) for l in tail):
+            sign = [l.strip() for l in tail] + sign
+            paras.pop()
+            continue
+        # A closing line run on the last paragraph: "...soon.\nBest,\nQingyuan Yao"
+        keep = list(tail)
+        while keep and (_SIGN_OFF.match(keep[-1].strip()) or (len(keep[-1].split()) <= 3
+                                                               and not keep[-1].strip().endswith("."))):
+            sign.insert(0, keep.pop().strip())
+        if len(keep) != len(tail):
+            paras[-1] = "\n".join(keep).strip()
+            if not paras[-1]:
+                paras.pop()
+        break
+    return salutation, paras, sign
+
+
+def _sentences(paragraphs):
+    out = []
+    for p in paragraphs:
+        out.extend(s.strip() for s in _SENTENCE.findall(p) if s.strip())
+    return out
+
+
+def _content(text):
+    return {w for w in _WORD.findall(text.lower()) if w not in _COMMON}
+
+
 def problems(text, avoid=()):
     """Everything about a draft that breaks his house style -> list of short strings; empty means clean.
 
@@ -90,17 +156,43 @@ def problems(text, avoid=()):
     """
     out = []
     t = text or ""
-    low = t.lower()
+    low = t.lower().replace("’", "'")
+    salutation, body, sign = _parts(t)
+    sentences = _sentences(body)
     for e in cited(t, avoid):
         out.append("cites something on the do-not-cite list: %s" % e["claim"])
     if _DASH.search(t):
         out.append("em dash, en dash or double hyphen used instead of rewriting the clause")
-    hits = sorted({p for p in STOCK if p in low})
+    hits = [p for p, rx in _STOCK if rx.search(low)]
+    hits = [h for h in hits if not any(h != o and h in o for o in hits)]     # "drawn to" inside "i'm drawn to"
     if hits:
-        out.append("stock phrasing: " + ", ".join('"%s"' % h for h in hits[:4]))
+        out.append("stock phrasing: " + ", ".join('"%s"' % h for h in hits[:5]))
     if len(_TRIAD.findall(t)) > 1:
         out.append("parallel three-item lists more than once; keep at most one")
-    n = len(t.split())
+    if _NOT_JUST.search(t):
+        out.append('a "not just X but Y" / "not only X but also Y" construction')
+    if any(_CONNECTIVE.match(s) for s in sentences):
+        out.append("a sentence opening with Moreover, Furthermore or Additionally")
+    if any(s.endswith("?") for s in sentences):
+        out.append("a rhetorical question")
+    if any(_COLON.search(s) for s in sentences):
+        out.append("a colon setting up a reveal; say it in one plain sentence")
+    run = 0
+    for s in sentences:
+        run = run + 1 if re.match(r"^[\"'(]*I(?:'m|'ve|'d|'ll|’m|’ve|’d|’ll)?\b", s) else 0
+        if run >= 3:
+            out.append('three or more sentences in a row starting with "I"')
+            break
+    if len(body) >= 3:
+        opening, closing = _content(body[0]), _content(body[-1])
+        shared = opening & closing
+        if len(shared) >= 4 and len(shared) >= 0.4 * max(1, len(closing)):
+            out.append("the closing restates the opening")
+    if not salutation:
+        out.append('no "Dear ...," line to open it')
+    if not sign or sign[-1] != "Qingyuan Yao":
+        out.append('not signed "Qingyuan Yao" on the last line')
+    n = sum(len(p.split()) for p in body)
     if n < MIN_WORDS:
         out.append("too short at %d words; aim for 250 to 350" % n)
     elif n > MAX_WORDS:
@@ -126,37 +218,86 @@ def load_profile(path):
 
 
 def facts_for(profile, variant):
-    """The lines a letter for `variant` may draw on: the shared ones plus that variant's own.
-
-    An unknown variant gets the shared lines only. Better a thin letter than one that borrows bullets
-    from a resume he is not sending.
-    """
+    """The lines of the resume he is sending with the letter: the shared ones plus that variant's own,
+    verbatim. An unknown variant gets the shared lines only."""
     shared = [s for s in (profile.get("shared") or []) if isinstance(s, str)]
     own = [s for s in (profile.get("variants", {}).get(variant) or []) if isinstance(s, str)]
     return shared + own
 
 
-SYSTEM = """You draft a cover letter as Qingyuan Yao, in his own voice. You are given the posting and the
-exact contents of the one resume he is sending with it.
+def backup_facts(profile, variant):
+    """His other variants' lines that the one he is sending does not already carry word for word. They are
+    his and true; the letter may use one when it is clearly closer to the posting (his rule, 2026-10-19)."""
+    have = set(facts_for(profile, variant))
+    out = []
+    for name, lines in (profile.get("variants") or {}).items():
+        if name == variant:
+            continue
+        for line in lines or []:
+            if isinstance(line, str) and line not in have:
+                have.add(line)
+                out.append(line)
+    return out
+
+
+SYSTEM = """You draft a cover letter as Qingyuan Yao, in his own voice. You get the posting, the facts on
+the resume he is sending with it, and, as backup, facts from his other resume variants. Every fact is his
+and true; nothing else is.
+
+Step 1, pick. Choose the one or two experiences most closely related to THIS posting and company: the
+same domain, the same technology, or the same kind of problem. Prefer the facts on the resume he is
+sending; use a backup fact only when it is clearly closer to the posting. For each pick, say in one
+sentence why it relates.
+
+Step 2, write.
+- Open with the most related experience as a short story: the problem, what he did, and the result with
+  the real number from the facts. Tie it to something specific in the posting: the team, the product or
+  the problem it describes.
+- Add a second experience paragraph only if it shows a different strength.
+- If a central requirement of the posting is something the facts do not show, say so honestly in one
+  plain line. Do not pretend, and do not apologise.
+- Then his availability, from the facts, and a one-line close that does not repeat the opening.
+
+Voice. Natural and plain, like an engineer writing to another engineer. Contractions are fine. Vary the
+sentence length. Do not start three sentences in a row with "I". No rhetorical questions. No colon that
+sets up a reveal. No "not just X but Y" and no "not only X but also Y". No sentence that opens with
+Moreover, Furthermore or Additionally.
 
 Hard rules.
-- Every claim must be supported by the resume facts given. Never invent an employer, a project, a number,
-  a technology or a date. If the posting asks for something he does not have, leave it out; do not gesture
-  at it.
+- Every claim must come from the facts given. Never invent an employer, a project, a number, a technology
+  or a date.
 - No em dashes, en dashes or double hyphens anywhere. If a sentence wants one, rewrite the sentence.
-- No stock cover-letter phrasing: not "excited to apply", not "writing to express my interest", not
-  "passionate about", not "aligns perfectly", not "proven track record", not "I would welcome the
-  opportunity".
-- Use at most one three-item list in the whole letter. Varying sentence length matters more than rhythm;
-  do not build paragraphs out of parallel clauses.
-- Plain, specific, first person. Short words. Say what he did and what happened, with the real numbers
-  from the resume facts. One concrete thing from the posting itself, so it is clearly not a form letter.
+- No stock phrasing. Not "excited to apply", "writing to express my interest", "passionate about",
+  "aligns perfectly", "proven track record", "I would welcome the opportunity", "I'm drawn to",
+  "resonates", "at the intersection of", "eager to", "honed", "showcase", "spearheaded", "seamless",
+  "robust", "dynamic", "thrive", "invaluable", "testament" or "keen".
+- At most one three-item list in the whole letter.
+- 250 to 350 words between the greeting and the signature. "Dear Hiring Team," unless the posting names
+  a person. Signed "Qingyuan Yao" on its own last line.
+- Never cite anything on the do-not-cite list, even where a fact line says it.
 
-Shape. 250 to 350 words. "Dear Hiring Team," unless the posting names someone. Three or four short
-paragraphs: why this role at this company, the one or two pieces of his experience that bear on it with
-their numbers, availability, a one-line close. Sign "Qingyuan Yao".
+Answer with JSON only, no markdown fence:
+{"picks": [{"experience": "<which fact, in a few words>", "why": "<one sentence>"}],
+ "letter": "<the whole letter, paragraphs separated by blank lines>"}"""
 
-Return the letter only. No preamble, no notes, no markdown headings."""
+
+def parse_answer(text):
+    """The model's answer -> (letter, picks). It is asked for JSON; an answer that is not JSON is taken to be
+    the letter itself, so a model that ignores the format still yields a draft."""
+    raw = (text or "").strip()
+    body = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
+    start, end = body.find("{"), body.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            data = json.loads(body[start:end + 1])
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("letter"), str) and data["letter"].strip():
+            picks = [{"experience": str(p.get("experience") or ""), "why": str(p.get("why") or "")}
+                     for p in data.get("picks") or [] if isinstance(p, dict)]
+            return data["letter"].strip(), picks
+    return raw, []
+
 
 def api_error(e):
     """An HTTPError from the Messages API, as a sentence worth showing.
@@ -183,7 +324,7 @@ class Writer(object):
     """Anthropic Messages API over urllib, like verify.LLMVerifier: no SDK, and the key is held here and
     never logged, stored or returned."""
 
-    def __init__(self, api_key, model="claude-opus-5", transport=None, max_chars=18000, timeout=120):
+    def __init__(self, api_key, model=MODEL, transport=None, max_chars=18000, timeout=180):
         if not api_key:
             raise ValueError("Writer needs an API key")
         self._key = api_key
@@ -206,24 +347,31 @@ class Writer(object):
             return json.loads(r.read().decode("utf-8"))
 
     def _ask(self, messages):
-        payload = {"model": self.model, "max_tokens": 1400, "system": SYSTEM, "messages": messages}
+        # Opus 5.5 thinks before it writes (1,200 to 1,800 tokens on 2026-10-19), and the answer itself is
+        # about 700. At 2,400 the first draft was cut off mid-letter, so the budget leaves room for both.
+        payload = {"model": self.model, "max_tokens": 8000, "system": SYSTEM, "messages": messages}
         resp = self._transport(payload)
         parts = [b.get("text", "") for b in (resp.get("content") or []) if b.get("type") == "text"]
         return "\n".join(parts).strip()
 
     def write(self, entry, posting_text, profile, variant):
-        """-> {"text", "variant", "words", "problems", "retried", "model", "error"}
+        """-> {"text", "picks", "variant", "words", "problems", "retried", "model", "prompt", "error"}
+
+        picks  the experiences the model chose before writing, each with why it relates: [{"experience",
+               "why"}]. Shown with the draft, so he can see the reasoning and disagree with it.
 
         A draft that trips `problems` is sent back once with the list attached. The second answer is kept
         whatever it looks like: its remaining problems travel with it so the tab can show them, and he can
         fix three words faster than a third round trip can.
         """
-        out = {"text": "", "variant": variant, "words": 0, "problems": [], "retried": False,
-               "model": self.model, "error": None}
-        facts = facts_for(profile or {}, variant)
+        out = {"text": "", "picks": [], "variant": variant, "words": 0, "problems": [], "retried": False,
+               "model": self.model, "prompt": PROMPT_VERSION, "error": None}
+        profile = profile or {}
+        facts = facts_for(profile, variant)
         if not facts:
             out["error"] = "no resume facts for variant %r" % variant
             return out
+        backup = backup_facts(profile, variant)
         avoid = do_not_cite(profile)
 
         posting = (posting_text or "").strip()
@@ -239,25 +387,31 @@ class Writer(object):
                                          " %s" % e["instead"] if e["instead"] else "") for e in avoid)
         user = (
             "Company: %s\nRole: %s\nLocation: %s\nPosting URL: %s\n\n"
-            "Resume he is sending (variant %s). Every claim must come from this list:\n%s\n\n%s%s"
+            "The resume he is sending (variant %s):\n%s\n\n%s%s%s"
             % (entry.get("company") or "", entry.get("title") or "", entry.get("city") or "",
                entry.get("url") or "", variant,
                "\n".join("- " + f for f in facts),
-               ("Never cite any of these, even where a resume line above says them:%s\n\n" % never) if never else "",
+               ("Backup facts from his other resume variants:\n%s\n\n" % "\n".join("- " + f for f in backup))
+               if backup else "",
+               ("Do-not-cite list. Never cite any of these, even where a fact line above says them:%s\n\n"
+                % never) if never else "",
                tail))
         messages = [{"role": "user", "content": user}]
         try:
-            text = self._ask(messages)
+            answer = self._ask(messages)
+            text, picks = parse_answer(answer)
             bad = problems(text, avoid)
             if bad and text:
                 out["retried"] = True
                 messages += [
-                    {"role": "assistant", "content": text},
+                    {"role": "assistant", "content": answer},
                     {"role": "user", "content":
-                        "That draft breaks the rules in these ways:\n%s\n\nRewrite it. Keep what is "
-                        "specific and true, fix only what is listed, and return the letter only."
+                        "That letter breaks the rules in these ways:\n%s\n\nRewrite it. Keep what is "
+                        "specific and true, fix only what is listed, and answer with the same JSON."
                         % "\n".join("- " + b for b in bad)}]
-                text = self._ask(messages) or text
+                again, again_picks = parse_answer(self._ask(messages))
+                if again:
+                    text, picks = again, again_picks or picks
         except urllib.error.HTTPError as e:
             out["error"] = api_error(e)                      # before URLError: HTTPError is a subclass
             return out
@@ -266,6 +420,7 @@ class Writer(object):
             return out
 
         out["text"] = text
-        out["words"] = len(text.split())
+        out["picks"] = picks
+        out["words"] = sum(len(p.split()) for p in _parts(text)[1])
         out["problems"] = problems(text, avoid)
         return out

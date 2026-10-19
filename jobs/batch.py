@@ -54,7 +54,11 @@ skills_row, row_stance, app_stances, bans, yellow_marks, work_auth_blocks, close
 
 import concurrent.futures
 import datetime
+import functools
 import os
+import re
+import subprocess
+import sys
 import time
 import urllib.error
 
@@ -94,6 +98,7 @@ __all__ = [
     "write_letter",
     "save_letter",
     "letter_doc_path",
+    "letter_file",
     "letter_ready",
     "why_dropped",
 ]
@@ -108,8 +113,13 @@ SEED_PATH = os.path.join(DATA_DIR, "exclusions.seed.json")
 # lives in the data folder and never in the repository.
 PROFILE_PATH = os.path.join(DATA_DIR, letter.PROFILE_NAME)
 # Where "Save to document" writes. His own file, outside the app's folder on purpose: it keeps the
-# formatting he already uses, and it is where he goes looking for a letter.
-DEFAULT_LETTER_DOC = "~/Documents/Cover Letter.docx"
+# formatting he already uses, and it is where he goes looking for a letter. One file, overwritten on each
+# save (his decision); he moved it into ~/Documents/applications/ in October 2026. TODAY_LETTER_DOC in .env
+# overrides it.
+DEFAULT_LETTER_DOC = "~/Documents/applications/Cover Letter.docx"
+# Every saved letter is also written here, one file per letter. macOS does not guard the app's own folder,
+# so a draft is never lost to a missing permission on Documents.
+LETTERS_DIR = os.path.join(APP_DIR, "letters")
 
 # He closed out his earlier screening batches through this date (owner decision, 2026-10-01).
 DEFAULT_CUTOFF = "2026-09-24"
@@ -978,7 +988,7 @@ def _empty_status(now):
             "last_prepare": None, "feed": _feed_info(now), "seed_age": None, "seed_stale": False,
             "seed_imported": False, "seed_file": os.path.exists(SEED_PATH),
             "letter_key": bool(env.get(KEY_NAME)), "letter_profile": os.path.exists(PROFILE_PATH),
-            "letter_doc": letter_doc_path(),
+            "letter_doc": letter_doc_path(), "letter_file": letter_file(),
             "seed_problem": _seed_problem(os.path.exists(SEED_PATH), False, False, None),
             "verifier": _verifier_name(), "key_name": KEY_NAME, "cutoff": None,
             "cutoff_date": DEFAULT_CUTOFF, "sweep_floor": None, "bans": [], "marks": [], "caps": []}
@@ -1485,11 +1495,85 @@ def letter_doc_path():
     return os.path.expanduser(env.get("TODAY_LETTER_DOC", "").strip() or DEFAULT_LETTER_DOC)
 
 
+@functools.lru_cache(maxsize=1)
+def _window_programs():
+    """(the app, the program inside it) that run this window, as macOS's privacy settings list them: the
+    Today.app bundle install-gui.sh builds, and the Python it starts. The Python is the binary actually
+    running now (ps says which), shown as its .app bundle when it is inside one: a framework build runs
+    GUI code from Python.app, and that is the program the Files and Folders list names."""
+    app = os.path.expanduser("~/Applications/Today.app")
+    exe = os.path.realpath(sys.executable)
+    try:
+        ran = subprocess.run(["ps", "-o", "comm=", "-p", str(os.getpid())], capture_output=True, text=True,
+                             timeout=5).stdout.strip()
+        if ran.startswith("/"):
+            exe = ran
+    except (OSError, subprocess.SubprocessError):
+        pass
+    m = re.match(r"^(.*?\.app)/Contents/MacOS/", exe)
+    return app, (m.group(1) if m else exe)
+
+
+def _blocked_text(path, copy):
+    app, python = _window_programs()
+    return ("macOS did not let the Today window write %s. The letter is saved in %s. To fix it: System "
+            "Settings > Privacy & Security > Files and Folders, find Today (or Python) and turn on "
+            "Documents Folder. If neither is listed: Privacy & Security > Full Disk Access, click +, add %s, "
+            "and if saving still fails add %s too. Then quit and reopen Today."
+            % (_tilde(path), _tilde(copy) if copy else "nowhere else", _tilde(app), python))
+
+
+def _tilde(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path and path.startswith(home + os.sep) else path
+
+
+def letter_file():
+    """Whether "Save to document" can write the letter file now -> {"state", "path", "text"}.
+
+    state  "ready": it is there and can be read; "blocked": macOS (or the file's permissions) refuses;
+           "missing": the file is not there yet (the first save makes it from a blank document), or its
+           folder is not there (a save would fail; every letter still goes to letters/)
+    Reading the file is the test, because macOS's privacy settings guard reading and writing alike and
+    os.access does not know about them. The first such read can make macOS ask him, which is the fix."""
+    path = letter_doc_path()
+    folder = os.path.dirname(path)
+    out = {"state": "ready", "path": path, "text": ""}
+    try:
+        os.stat(folder)
+        with open(path, "rb"):
+            pass
+        if not os.access(path, os.W_OK):
+            out.update(state="blocked", text="the file is read-only")
+    except FileNotFoundError:
+        if os.path.exists(folder):
+            out.update(state="missing", text="the first save makes it from a blank document")
+        else:
+            out.update(state="missing", text="there is no folder %s" % _tilde(folder))
+    except PermissionError:
+        out.update(state="blocked", text=_blocked_text(path, LETTERS_DIR))
+    except OSError as e:
+        out.update(state="blocked", text="%s: %s" % (type(e).__name__, e))
+    return out
+
+
+def _copy_name(row):
+    """letters/<date> <company> - <title>.docx, safe to use as a file name on any system."""
+    raw = "%s %s - %s" % (datetime.date.today().isoformat(), row["company"], row["title"])
+    clean = re.sub(r"[^\w .,&()+-]+", " ", raw)
+    return " ".join(clean.split())[:120] + ".docx"
+
+
 def save_letter(conn, position):
-    """Write the letter already drafted for this row into the document. -> {"path", "paragraphs"}.
+    """Write the letter already drafted for this row into the document, and a copy into letters/.
+
+    -> {"path", "paragraphs", "copy", "saved", "problem"}
+       saved    True when the document itself was written
+       copy     the copy in ~/.config/today/letters/, written first, every time
+       problem  why the document was not written (macOS refused, with the fix; or there is no folder)
 
     Only ever writes a draft that exists: drafting costs money and a page fetch, so this does not
-    quietly make one. Overwrites the file, which is the point, and does it atomically.
+    quietly make one. Overwrites the document, which is the point, and does it atomically.
     """
     b = _require_open(conn)
     row = next((r for r in state.batch_rows(conn, b["id"]) if r["position"] == int(position)), None)
@@ -1498,11 +1582,22 @@ def save_letter(conn, position):
     draft = (row.get("detail") or {}).get("letter") or {}
     if not (draft.get("text") or "").strip():
         raise ValueError("draft the letter first")
+    os.makedirs(LETTERS_DIR, exist_ok=True)
+    copy = os.path.join(LETTERS_DIR, _copy_name(row))
+    docxout.write(copy, draft["text"])
     path = letter_doc_path()
-    paragraphs = docxout.write(path, draft["text"])
+    out = {"path": path, "paragraphs": 0, "copy": copy, "saved": False, "problem": None}
+    try:
+        out["paragraphs"] = len(docxout.write(path, draft["text"]))
+        out["saved"] = True
+    except PermissionError:
+        out["problem"] = _blocked_text(path, copy)
+    except ValueError as e:
+        out["problem"] = "%s. The letter is saved in %s." % (e, _tilde(copy))
     state.set_row_detail(conn, b["id"], row["position"], "letter",
-                         dict(draft, saved_to=path, saved_paragraphs=len(paragraphs)))
-    return {"path": path, "paragraphs": len(paragraphs)}
+                         dict(draft, saved_to=path if out["saved"] else None, saved_copy=copy,
+                              saved_paragraphs=out["paragraphs"], save_problem=out["problem"]))
+    return out
 
 
 def letter_ready():
