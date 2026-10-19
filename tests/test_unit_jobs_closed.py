@@ -127,6 +127,20 @@ class AskingTheAts(unittest.TestCase):
         self.assertEqual(self.check(url, {api: (200, shut)})["state"], "closed")
         self.assertEqual(self.check(url, {api: (200, gone)})["state"], "closed")
 
+    def test_oracle_without_the_requisition_or_past_its_end_date_is_closed(self):
+        url = "https://abcd.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/12345"
+        api = ("https://abcd.fa.us2.oraclecloud.com/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails"
+               "?expand=all&onlyData=true&finder=ById%3BId%3D%2212345%22%2CsiteNumber%3DCX_1")
+        self.assertEqual(closed.ats_of(url), ("oracle", {}))
+        live = json.dumps({"items": [{"Id": "12345", "ExternalPostedEndDate": None}]})
+        ended = json.dumps({"items": [{"Id": "12345", "ExternalPostedEndDate": "2026-10-01T00:00:00+00:00"}]})
+        later = json.dumps({"items": [{"Id": "12345", "ExternalPostedEndDate": "2026-12-01"}]})
+        self.assertEqual(self.check(url, {api: (200, live)})["state"], "open")
+        self.assertEqual(self.check(url, {api: (200, later)})["state"], "open")
+        self.assertEqual(self.check(url, {api: (200, ended)})["state"], "closed")
+        self.assertEqual(self.check(url, {api: (200, json.dumps({"items": [], "count": 0}))})["state"], "closed")
+        self.assertEqual(self.check(url, {api: (500, "")})["state"], "unknown")
+
     def test_a_site_that_does_not_answer_is_unknown_and_never_raises(self):
         url = "https://job-boards.greenhouse.io/hooli/jobs/4011223344"
         api = "https://boards-api.greenhouse.io/v1/boards/hooli/jobs/4011223344"

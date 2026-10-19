@@ -608,24 +608,24 @@ function jobDetail(r) {
     if (checks.children.length) kids.push(checks);
   }
   // For a row still to be applied to, or one that was given its list while it was.
-  if (r.workday && (d.skills || r.status === "shown")) { kids.push(h("div", { class: "jsect" }, "Skills to enter on Workday")); kids.push(skillsBlock(r, d)); }
+  if (r.skills_form && (d.skills || r.status === "shown")) { kids.push(h("div", { class: "jsect" }, "Skills to enter on " + r.skills_form)); kids.push(skillsBlock(r, d)); }
   kids.push(h("div", { class: "jsect" }, "Cover letter"));
   kids.push(letterBlock(r, d));
   if (r.url) kids.push(h("div", { class: "jlink selectable" }, r.url));
   return h("div", { class: "detail", onclick: (e) => e.stopPropagation() }, kids);
 }
 
-// Workday's application form has a Skills box. Which skills go in it is decided in jobs/skills.py: at most
-// ten, the ones the posting names first, every one of them from the resume file. Clicking one copies it.
+// Workday's and Oracle Cloud's application forms have a Skills box. Which skills go in it is decided in
+// jobs/skills.py: at most ten, the ones the posting names first, every one of them from one of the resumes
+// (he enters every experience whatever resume is attached). Clicking one copies it.
 function skillsBlock(r, d) {
   const j = S.jobs, K = d.skills;
   if (!K) return h("div", {}, j.letter_profile ? (S.jBusy || "Not read yet.")
-    : "Add jobs-data/resume.json first. The skills are taken from your resume, so nothing is suggested that it does not name.");
+    : "Add jobs-data/resume.json first. The skills are taken from your resumes, so nothing is suggested that they do not name.");
   if (!K.skills.length) return h("div", { class: "selectable" }, K.note);
   const chips = K.skills.map((s) => h("button", {
-    class: "jskill" + (s.posting ? " hit" : "") + (s.own ? "" : " other"),
-    title: (s.posting ? "Named in the posting." : "From your resume.")
-      + (s.own ? "" : " It is on another of your resume variants, not the " + (K.variant || "one you are sending") + " one.") + " Click to copy.",
+    class: "jskill" + (s.posting ? " hit" : ""),
+    title: (s.posting ? "Named in the posting." : s.domain ? "Asked for in this company's line of work." : "From your resumes.") + " Click to copy.",
     onclick: async (e) => { e.stopPropagation(); if (await call("copy_text", s.name)) toast("Copied " + s.name); } }, s.name));
   return h("div", {}, h("div", { class: "jskills" }, chips),
     h("div", { class: "meta selectable" }, K.note + (K.read !== "page" && S.jBusy ? "  " + S.jBusy : "")));
@@ -686,7 +686,7 @@ function toggleJob(r) {
   // Verifying and reading the skills also ask whether the posting is still open. Otherwise opening a row
   // asks on its own: always for a row shown closed, and at most once a day for the rest.
   if (j.verifier === "llm" && !d.verdict) verifyJob(r.position);
-  else if (r.workday && j.letter_profile && (d.skills || {}).read == null) readSkills(r.position);
+  else if (r.skills_form && j.letter_profile && (d.skills || {}).read == null) readSkills(r.position);
   else if (r.url && (isClosed(r) || !d.closed || d.closed.checked !== iso(new Date()))) checkJob(r.position);
 }
 

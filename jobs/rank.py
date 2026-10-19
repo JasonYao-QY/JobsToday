@@ -135,6 +135,17 @@ DEFAULT_PREFS = {
     # Small robotics startups rank below the tiered firms (proposal §6). Only
     # applied when the company is in no tier.
     "robotics": r"\brobot\w*\b|\bautonom\w*\b|\bdrone\w*\b",
+    # Self-driving and robotics companies. Their ML roles get the MLLM resume (his robotics
+    # perception and world-model work) even when the title says nothing about robots ("Semantics
+    # Intern"). A company whose name says robot/autonomous/drone counts without being listed here.
+    "av_names": [
+        "Waymo", "Zoox", "Nuro", "Aurora", "Aurora Innovation", "Cruise", "Motional", "Applied Intuition",
+        "Kodiak Robotics", "Wayve", "May Mobility", "Pony.ai", "WeRide", "Gatik", "Waabi", "Stack AV",
+        "Torc Robotics", "Plus", "Skydio", "Zipline", "Boston Dynamics", "Figure", "Figure AI",
+        "Agility Robotics", "1X", "1X Technologies", "Physical Intelligence", "Skild AI", "Covariant",
+        "Dexterity", "Intrinsic", "Apptronik", "Sanctuary AI", "Serve Robotics", "Symbotic",
+        "Locus Robotics", "Shield AI", "Anduril", "Anduril Industries", "Bear Robotics",
+    ],
     "finance_names": [
         "Citadel", "Citadel Securities", "Jane Street", "Two Sigma",
         "Hudson River Trading", "D. E. Shaw", "Susquehanna International Group (SIG)",
@@ -213,12 +224,38 @@ def firm_tier(company, prefs=None, company_key=None):
 
 # --------------------------------------------------------------------------
 # resume variant
+#
+# Five variants, one per kind of role (his rules, 2026-10-19), checked in this order; the first that
+# applies picks:
+#   MLLM     robotics, embodied AI, autonomy / AV, perception, planning, prediction; and an ML role at a
+#            self-driving or robotics company whatever its title says. It leads with his robotics
+#            perception and world-model work. Evaluation and multimodal wording stays here too: its
+#            Methods line is ablations, seeded harnesses and metric calibration.
+#   AIML     generative media, LLM post-training, alignment, foundation models, GenAI, RAG; then any
+#            other machine-learning role. It leads with his generative-model and retrieval projects.
+#   Data     data science, analytics, quant research
+#   SWE-fin  quant development, trading systems, fintech infrastructure: software at a finance firm
+#   SWE      the rest
 
-_R_LLM = _T(r"\bllm\b|\blarge language\b|\bmultimodal\b|\bgenerative\b|\bgenai\b"
-            r"|\bevaluation\b|\bbenchmark|\bfoundation model|\bvision[- ]language\b")
+# Unambiguous robotics / autonomy words: these pick MLLM on their own.
+_R_ROBOT = _T(r"\brobot\w*|\bembodied\b|\bautonom\w*|\bself[- ]driving\b|\bAV\b|\bperception\b"
+              r"|\bcomputer vision\b|\b3d vision\b|\bSLAM\b|\blidar\b|\bsensor fusion\b|\bworld models?\b"
+              r"|\bmotion planning\b|\bbehaviou?r prediction\b|\bmanipulation\b|\bdrones?\b")
+# Words that are robotics only beside ML wording ("Machine Learning Intern - Planning/Prediction"), not
+# in "Product Planning Intern" or "Financial Planning".
+_R_ROBOT_WEAK = _T(r"\bplann(?:ing|er)\b|\bprediction\b|\bsemantics?\b|\blocali[sz]ation\b|\bmapping\b"
+                   r"|\bintent\b")
+_R_GENAI = _T(r"\bgenerative\b|\bgen ?ai\b|\bpost[- ]training\b|\balignment\b|\brlhf\b|\bfine[- ]tun\w*"
+              r"|\b(?:reinforcement learning|rl) for llms?\b"
+              r"|\bfoundation(?:al)? models?\b|\bRAG\b|\bretrieval[- ]augmented\b|\bdiffusion\b")
+_R_LLM = _T(r"\bllms?\b|\blarge language\b|\bmultimodal\b|\bvision[- ]language\b|\bevaluation\b"
+            r"|\bbenchmark")
 _R_ML = _T(r"\bmachine learning\b|\bml\b|\bdeep learning\b|\bai\b|\bartificial intelligence\b"
-           r"|\bapplied scientist\b|\bresearch (engineer|scientist)\b|\bperception\b"
-           r"|\bcomputer vision\b|\bnlp\b|\bautonomy\b")
+           r"|\bapplied scientist\b|\bresearch (engineer|scientist)\b|\bnlp\b")
+_R_QUANT_DEV = _T(r"\bquant(?:itative)? (?:developer|development|engineer\w*)\b|\btrading (?:systems?|infrastructure"
+                  r"|platform|technology)\b|\bfintech\b|\blow[- ]latency\b|\belectronic trading\b")
+_R_QUANT_RESEARCH = _T(r"\bquant(?:itative)? (?:research\w*|analyst|strateg\w*|trader)\b")
+_R_DATA_SCIENCE = _T(r"\bdata scien\w*\b|\bdata engineer\w*\b|\banalytics\b|\banalyst\b")
 _R_DATA = _T(r"\bdata\b|\banalytics\b|\banalyst\b|\bbusiness intelligence\b"
              r"|\bquantitative research\b|\bquant(itative)? researcher\b|\bresearch\b|\bstatistic")
 _R_FIN_RESEARCH = _T(r"\bresearch\b|\banalyst\b|\bquant\w*\b|\banalytics\b|\bmodel(l)?ing\b"
@@ -228,20 +265,45 @@ _R_SWE = _T(r"\bsoftware\b|\bswe\b|\bdeveloper\b|\bbackend\b|\bfull[- ]?stack\b"
             r"|\binfrastructure\b|\bplatform\b|\bengineer\b|\btechnology\b|\bdevelopment\b")
 
 
-def resume_for(verdict, prefs=None, company_key=None):
-    """(variant, why). One of SWE, SWE-fin, Data, AIML, MLLM.
+def _category(verdict):
+    cat = verdict.get("category")
+    if cat is None and verdict.get("variants"):
+        cat = verdict["variants"][0].get("category")
+    return cat or ""
 
-    SWE-fin carries the payments/KYC-AML and regulatory bullets plain SWE
-    does not; it is the pick for software roles at trading firms, banks,
-    exchanges and payments companies. Quant *research* at those firms goes
-    to Data (his correction of 2026-10-18), quant *development* to SWE-fin.
+
+def _av_company(company, prefs, company_key=None):
+    """A self-driving or robotics company: listed in av_names, or its name says so."""
+    return _in(company, prefs.get("av_names") or [], company_key) or bool(_T(prefs["robotics"]).search(company))
+
+
+def resume_for(verdict, prefs=None, company_key=None):
+    """(variant, why). One of SWE, SWE-fin, Data, AIML, MLLM; the rules are in the comment above.
+
+    Quant *research* at a finance firm goes to Data (his correction of 2026-10-18), quant *development* to
+    SWE-fin, which carries the payments/KYC-AML and regulatory bullets plain SWE does not.
     """
-    title = verdict.get("title") or ""
+    prefs = prefs or DEFAULT_PREFS
+    title, company = verdict.get("title") or "", verdict.get("company") or ""
     fin = is_finance(verdict, prefs, company_key)
+    ml_words = bool(_R_ML.search(title) or _R_LLM.search(title) or _R_GENAI.search(title))
+    if _R_ROBOT.search(title):
+        return "MLLM", "robotics / autonomy / perception role"
+    if _R_ROBOT_WEAK.search(title) and ml_words:
+        return "MLLM", "planning / prediction ML role"
+    if (_av_company(company, prefs, company_key) and not _R_DATA_SCIENCE.search(title)
+            and (ml_words or _category(verdict) == "AI/ML/Data")):
+        return "MLLM", "ML role at a self-driving or robotics company"
+    if _R_GENAI.search(title):
+        return "AIML", "generative AI / foundation-model role"
     if _R_LLM.search(title):
         return "MLLM", "LLM / multimodal / evaluation wording"
     if _R_ML.search(title):
         return "AIML", "machine-learning role"
+    if _R_QUANT_RESEARCH.search(title) and not _R_BUILD.search(title):
+        return "Data", "quant research"
+    if _R_QUANT_DEV.search(title):
+        return "SWE-fin", "quant development / trading systems / fintech infrastructure"
     if fin and _R_SWE.search(title) and not _R_FIN_RESEARCH.search(title):
         return "SWE-fin", "software role at a finance or payments firm"
     if fin and _R_FIN_RESEARCH.search(title) and not _R_BUILD.search(title):

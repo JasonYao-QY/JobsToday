@@ -73,7 +73,7 @@ class TheJobsTab(ApiHome):
     def test_the_tabs_payload_says_which_rows_are_on_workday_and_carries_their_skills(self):
         self.prepare(self.conn())
         row = self.api.jobs_state()["rows"][0]
-        self.assertIs(row["workday"], True)
+        self.assertEqual(row["skills_form"], "Workday")
         self.assertEqual([s["name"] for s in row["detail"]["skills"]["skills"]], ["Python", "SQL", "TypeScript"])
 
     def test_reading_one_rows_skills_reports_what_it_found(self):

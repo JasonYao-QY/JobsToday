@@ -28,7 +28,7 @@ Rules this module exists to keep:
   replaces a figure found by pattern, because it read the whole posting.
 
   A page is read once, for everything. The same fetch that gives the pay gives the sentence, if there is
-  one, that closes the role to someone who needs a visa (workauth.py), and for a Workday application
+  one, that closes the role to someone who needs a visa (workauth.py), and for a Workday or Oracle application
   the skills to type into its form (skills.py). Both are kept on the row. read_applied() does the first
   of those for rows he applied to before that sentence was looked for.
 
@@ -710,7 +710,7 @@ def _with_overlaps(conn, rows):
 
 
 def _profile():
-    """The resume file (jobs-data/resume.json), or None. Cover letters and Workday skills both draw on it."""
+    """The resume file (jobs-data/resume.json), or None. Cover letters and the skills box both draw on it."""
     return letter.load_profile(PROFILE_PATH)
 
 
@@ -718,14 +718,15 @@ def _skills_for(row, text, read_from, profile):
     """skills.recommend for one row; None when there is no resume file to take skills from."""
     if profile is None:
         return None
-    return skills.recommend(text, profile, row["resume"] or "SWE", read_from=read_from)
+    return skills.recommend(text, profile, row["resume"] or "SWE", read_from=read_from,
+                            company=row["company"], company_key=_company_key)
 
 
 def _view(conn, rows):
-    """The rows as the tab shows them: the stored row, its overlaps (_with_overlaps), and two things
-    worked out on every read instead of stored. `workday` says whether the application is on Workday.
-    And a Workday row whose posting has not been read yet gets the skills his resume gives on its own,
-    so there is a list to type from before any page is fetched."""
+    """The rows as the tab shows them: the stored row, its overlaps (_with_overlaps), and things worked
+    out on every read instead of stored. `skills_form` says whether the application form has a Skills box
+    ("Workday", "Oracle") or not (None). A row with one whose posting has not been read yet gets the
+    skills his resumes give on their own, so there is a list to type from before any page is fetched."""
     rows = _with_overlaps(conn, rows)
     marks, capped = _marks(conn), _capped_now(conn)
     profile = False                     # False: not loaded yet. None: there is no file.
@@ -733,8 +734,8 @@ def _view(conn, rows):
         r["stance"] = row_stance(r, marks)
         cap = _cap_for(r["company"], capped) if r["status"] == "shown" else None
         r["capped"] = cap["text"] if cap else None
-        r["workday"] = skills.is_workday(r["url"])
-        if r["workday"] and r["status"] == "shown" and not (r["detail"] or {}).get("skills"):
+        r["skills_form"] = skills.form_of(r["url"])
+        if r["skills_form"] and r["status"] == "shown" and not (r["detail"] or {}).get("skills"):
             if profile is False:
                 profile = _profile()
             got = _skills_for(r, "", None, profile)
@@ -1120,7 +1121,7 @@ def close_batch(conn):
 
 
 # ----------------------------------------------------------------------------
-# reading the postings: pay, the work-authorization line, Workday skills
+# reading the postings: pay, the work-authorization line, the skills to enter
 # ----------------------------------------------------------------------------
 
 def _stance_record(page):
@@ -1135,8 +1136,8 @@ def _stance_record(page):
 
 def _keep_page(conn, batch_id, row, page, profile):
     """Store on a row what a fetched posting page says beside its pay: the sentence, if there is one,
-    that closes the role to someone who needs work authorization, and for a Workday application the
-    skills to type into its form. An unreadable page is recorded as unreadable, so it is tried again,
+    that closes the role to someone who needs work authorization, and for a Workday or Oracle application
+    the skills to type into its form. An unreadable page is recorded as unreadable, so it is tried again,
     but it never replaces what an earlier fetch of the same posting did read."""
     readable = bool(page.get("readable"))
     text = (page.get("text") or "") if readable else ""
@@ -1148,7 +1149,7 @@ def _keep_page(conn, batch_id, row, page, profile):
             state.set_row_detail(conn, batch_id, row["position"], name, value)
 
     keep("workauth", _stance_record(page))
-    if skills.is_workday(row["url"]):
+    if skills.form_of(row["url"]):
         got = _skills_for(row, text, read_from, profile)
         if got is not None:
             keep("skills", got)
@@ -1156,14 +1157,14 @@ def _keep_page(conn, batch_id, row, page, profile):
 
 def _unread(row, profile):
     """True when an open row's page still has something to give beside pay: nobody has read its
-    work-authorization line (not this module by pattern, not a verifier), or it is a Workday row whose
-    skills have not been set against the posting. Without a resume file there are no skills to set."""
+    work-authorization line (not this module by pattern, not a verifier), or it is a Workday or Oracle row
+    whose skills have not been set against the posting. Without a resume file there are no skills to set."""
     d = row["detail"] or {}
     if not row["url"]:
         return False
     if (d.get("workauth") or {}).get("read") != "page" and not (d.get("verdict") or {}).get("readable"):
         return True
-    return (profile is not None and skills.is_workday(row["url"])
+    return (profile is not None and skills.form_of(row["url"]) is not None
             and (d.get("skills") or {}).get("read") != "page")
 
 
@@ -1199,7 +1200,7 @@ def _keep_closed(conn, batch_id, row, st):
 
 def read_postings(conn, fetch=None, progress=None, check=None):
     """Read each open row's posting once and keep what it says: the pay, the work-authorization line,
-    and for a Workday row the skills to enter.
+    and for a Workday or Oracle row the skills to enter.
 
     -> {"rows", "posting", "estimate", "fetched", "unreadable", "closed"}
 
@@ -1419,7 +1420,7 @@ def verify_row(conn, position, fetch=None, transport=None, check=None):
 
 
 def skills_row(conn, position, fetch=None, check=None):
-    """Read one Workday row's posting for the skills to enter, when he opens the row and the list has
+    """Read one Workday or Oracle row's posting for the skills to enter, when he opens the row and the list has
     not been set against the posting yet. -> the skills dict now on the row (see skills.recommend).
 
     One page fetch, no key, no model. What else the page says is kept too, exactly as read_postings
@@ -1428,8 +1429,9 @@ def skills_row(conn, position, fetch=None, check=None):
     row = next((r for r in state.batch_rows(conn, b["id"]) if r["position"] == int(position)), None)
     if row is None:
         raise ValueError("no position %s in this batch" % position)
-    if not skills.is_workday(row["url"]):
-        raise ValueError("row %s is not a Workday application" % position)
+    if not skills.form_of(row["url"]):
+        raise ValueError("row %s is not a Workday or Oracle application, so there is no Skills box"
+                         % position)
     profile = _profile()
     if profile is None:
         raise ValueError("no jobs-data/%s, so there are no skills to take from your resume"

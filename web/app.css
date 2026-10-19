@@ -304,7 +304,6 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; background: var
 .jskill { border: 0; border-radius: 6px; padding: 3px 9px; font-size: 12.5px; background: var(--card); color: var(--text2); cursor: pointer; }
 .jskill:hover { background: var(--sel); }
 .jskill.hit { color: var(--accent); font-weight: 600; }
-.jskill.other { font-style: italic; }
 .jquote { color: var(--text3); }
 .jwhy .btn { flex: none; align-self: center; }
 .jwhy .st { font-size: 11px; font-weight: 600; width: 74px; flex: none; color: var(--text2); padding-top: 1px; }

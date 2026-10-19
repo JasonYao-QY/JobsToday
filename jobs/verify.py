@@ -78,16 +78,46 @@ _WORKDAY_SITE = re.compile(
     + r"recruiting/(?P<tenant>[^/?#]+)/(?P<site>[^/?#]+)/(?P<rest>job/[^?#]+)")
 
 
+# Oracle Recruiting Cloud's candidate site, also a JavaScript app:
+# <host>.oraclecloud.com/hcmUI/CandidateExperience/en/sites/<site>/job/<id> (or .../requisitions/preview/<id>).
+_ORACLE = re.compile(
+    r"^https://(?P<host>[\w.-]+\.oraclecloud\.com)/hcmUI/CandidateExperience/(?:[\w-]+/)?sites/"
+    r"(?P<site>[^/?#]+)/(?:job|requisitions/preview)/(?P<id>\d+)")
+
+
 def page_url(url):
-    """(fetch_url, kind). Workday postings are rendered by JavaScript;
-    their public JSON endpoint carries the same description, so fetch that.
-    Everything else is fetched as HTML."""
+    """(fetch_url, kind). Workday and Oracle Cloud postings are rendered by JavaScript; their public JSON
+    endpoints carry the same description, so fetch those. Everything else is fetched as HTML."""
     m = _WORKDAY.match(url or "") or _WORKDAY_SITE.match(url or "")
     if m:
         return ("https://%s/wday/cxs/%s/%s/%s" % (
             m.group("host"), m.group("tenant"), m.group("site"), m.group("rest")),
             "workday")
+    m = _ORACLE.match(url or "")
+    if m:
+        finder = 'ById;Id="%s",siteNumber=%s' % (m.group("id"), m.group("site"))
+        return ("https://%s/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails"
+                "?expand=all&onlyData=true&finder=%s" % (m.group("host"), urllib.parse.quote(finder, safe="")),
+                "oracle")
     return url, "html"
+
+
+def _oracle_text(body):
+    """The posting out of Oracle's requisition JSON: title, location, the description, the duties, the
+    qualifications, and the skills the requisition lists. "" when the requisition is not there."""
+    try:
+        items = json.loads(body).get("items") or []
+    except (ValueError, AttributeError):
+        items = []
+    req = items[0] if items and isinstance(items[0], dict) else {}
+    parts = [req.get("Title") or "", req.get("PrimaryLocation") or ""]
+    for k in ("ShortDescriptionStr", "ExternalDescriptionStr", "ExternalResponsibilitiesStr",
+              "ExternalQualificationsStr", "CorporateDescriptionStr"):
+        parts.append(html_to_text(req.get(k) or ""))
+    listed = [x.get("Skill") or x.get("Name") or "" for x in req.get("skills") or [] if isinstance(x, dict)]
+    if any(listed):
+        parts.append("Skills: " + ", ".join(x for x in listed if x))
+    return "\n".join(p for p in parts if p)
 
 
 class _Text(html.parser.HTMLParser):
@@ -152,7 +182,7 @@ def page_text(url, timeout=30, opener=None):
     fetch_url, kind = page_url(url)
     opener = opener or urllib.request.urlopen
     headers = {"User-Agent": _UA,
-               "Accept": "application/json" if kind == "workday" else "text/html,*/*"}
+               "Accept": "application/json" if kind in ("workday", "oracle") else "text/html,*/*"}
     out = {"url": url, "fetched": fetch_url, "kind": kind, "text": "",
            "readable": False, "error": None}
     try:
@@ -178,6 +208,8 @@ def page_text(url, timeout=30, opener=None):
                  info.get("timeType") or "", info.get("startDate") or "",
                  html_to_text(info.get("jobDescription") or "")]
         text = "\n".join(p for p in parts if p)
+    elif kind == "oracle":
+        text = _oracle_text(body)
     else:
         text = _json_ld_text(body)
         visible = html_to_text(body)

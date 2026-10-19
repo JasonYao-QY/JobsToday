@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Workday skills on the rows of a batch, through jobs/batch.py's public functions.
+"""Skills-box lists on the rows of a batch, through jobs/batch.py's public functions.
 
-A row whose application is on Workday carries the skills to type into Workday's form: at most ten, the
-ones the posting names first, all of them from the resume file. These tests pin where that list comes
+A row whose application is on Workday or Oracle Cloud carries the skills to type into the form's Skills box:
+at most ten, the ones the posting names first, all of them from the resume file. These tests pin where that list comes
 from at each moment (before anything is read, after Prepare has read the postings, when he opens a row)
 and that the reading costs no extra fetch.
 
@@ -23,6 +23,7 @@ from tests._jobs import NEW, JobsHomeTest, posting          # noqa: E402
 
 WORKDAY = "https://acme.wd5.myworkdayjobs.com/Careers/job/Denver-CO/Software-Engineer-Intern_R1"
 GREENHOUSE = "https://job-boards.greenhouse.io/globex/jobs/42"
+ORACLE = "https://abcd.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/12345"
 
 BODY = ("About the role. You will work with engineers on real systems and ship code that matters to the "
         "business. ") * 5
@@ -72,18 +73,25 @@ class SkillsHome(JobsHomeTest):
         return [s["name"] for s in found["skills"] if all(s[k] == v for k, v in where.items())]
 
 
-class SkillsOnRows(SkillsHome):
+class WhichRows(SkillsHome):
 
-    # ---- which rows ----
+    FEED = SkillsHome.FEED + [at("oc", "Initech", ORACLE)]
 
-    def test_only_a_workday_application_gets_a_skills_list(self):
+    def test_only_an_application_with_a_skills_box_gets_a_skills_list(self):
         conn = self.conn()
         self.prepare(conn)
-        batch.read_postings(conn, fetch=fake_fetch())
-        self.assertIs(self.row(conn, "Acme Widgets")["workday"], True)
+        batch.read_postings(conn, fetch=fake_fetch(dict(PAGES, **{ORACLE: PAGES[GREENHOUSE]})))
+        self.assertEqual(self.row(conn, "Acme Widgets")["skills_form"], "Workday")
         self.assertIn("skills", self.row(conn, "Acme Widgets")["detail"])
-        self.assertIs(self.row(conn, "Globex")["workday"], False)
+        oracle = self.row(conn, "Initech")
+        self.assertEqual(oracle["skills_form"], "Oracle")
+        self.assertEqual(oracle["detail"]["skills"]["read"], "page")
+        self.assertEqual(self.names(oracle["detail"]["skills"], posting=True), ["Python"])
+        self.assertIsNone(self.row(conn, "Globex")["skills_form"])
         self.assertNotIn("skills", self.row(conn, "Globex")["detail"])
+
+
+class SkillsOnRows(SkillsHome):
 
     # ---- before anything is read ----
 
@@ -183,7 +191,7 @@ class SkillsOnRows(SkillsHome):
         self.prepare(conn)
         with self.assertRaises(ValueError) as e:
             batch.skills_row(conn, self.row(conn, "Globex")["position"], fetch=fake_fetch())
-        self.assertIn("not a Workday application", str(e.exception))
+        self.assertIn("not a Workday or Oracle application", str(e.exception))
         with self.assertRaises(ValueError):
             batch.skills_row(conn, 99, fetch=fake_fetch())
 
@@ -246,7 +254,7 @@ class NoResumeFile(SkillsHome):
         self.prepare(conn)
         batch.read_postings(conn, fetch=fake_fetch())
         row = self.row(conn, "Acme Widgets")
-        self.assertIs(row["workday"], True)
+        self.assertEqual(row["skills_form"], "Workday")
         self.assertNotIn("skills", row["detail"])
 
     def test_the_page_is_not_fetched_again_and_again_for_skills_that_cannot_be_set(self):

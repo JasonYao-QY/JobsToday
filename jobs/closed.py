@@ -12,6 +12,8 @@ How each ATS is asked (the URL decides which):
   Lever            api.lever.co/v0/postings/<company>/<id>: 404 is closed
   SmartRecruiters  api.smartrecruiters.com/v1/companies/<company>/postings/<id>: 404 is closed
   Workday          the cxs JSON verify.py already reads: 404, or a posting it says cannot be applied to
+  Oracle Cloud     the requisition JSON verify.py reads: no requisition under that id, or one whose posting
+                   end date has passed
   Eightfold        (Netflix's explore.jobs.netflix.net, *.eightfold.ai) the job page and its JSON keep serving a
                    closed job, with no closed flag and no Apply button. The search view, <host>/careers?pid=<id>,
                    is what tells: it puts an open posting first among the positions it embeds, and leaves a
@@ -94,6 +96,8 @@ def ats_of(url):
             return "smartrecruiters", {"company": m.group(1), "id": m.group(2)}
     if re.search(r"\.myworkdayjobs\.com$|^wd\d+\.myworkdaysite\.com$", host):
         return "workday", {}
+    if host.endswith(".oraclecloud.com") and "/hcmUI/CandidateExperience/" in path:
+        return "oracle", {}
     pid = None
     m = re.match(r"^/careers/job/(\d{6,})", path)
     if m:
@@ -204,6 +208,31 @@ def _workday(url, fetch, today):
     return _result("open", "Workday lists it", today)
 
 
+def _oracle(url, fetch, today):
+    from jobs import verify                                     # the REST address is verify.py's knowledge
+    api, kind = verify.page_url(url)
+    if kind != "oracle":
+        return _result("unknown", "not an Oracle Cloud posting link", today)
+    status, text, _ = fetch(api)
+    if status in (404, 410):
+        return _result("closed", "Oracle says it is gone (HTTP %d)" % status, today)
+    if status != 200:
+        return _result("unknown", "Oracle answered HTTP %s" % status, today)
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return _result("unknown", "Oracle's answer had no requisitions in it", today)
+    if not items:
+        return _result("closed", "the company's Oracle site no longer has it", today)
+    end = str((items[0] or {}).get("ExternalPostedEndDate") or "")[:10]
+    if end and end < (today or datetime.date.today()).isoformat():
+        return _result("closed", "its posting ended on %s" % end, today)
+    return _result("open", "Oracle lists it", today)
+
+
 _SMART_APPLY = re.compile(r'<code[^>]*\bid=["\']?smartApplyData\b["\']?[^>]*>(.*?)</code>', re.S | re.I)
 
 
@@ -253,6 +282,8 @@ def _ask_ats(kind, d, url, fetch, today):
                         % (d["company"], d["id"]), today, "SmartRecruiters")
     if kind == "workday":
         return _workday(url, fetch, today)
+    if kind == "oracle":
+        return _oracle(url, fetch, today)
     return _eightfold(d, fetch, today)
 
 

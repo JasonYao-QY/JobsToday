@@ -670,8 +670,8 @@ class Api(object):
         progress("Fetching the feed…")
         with contextlib.closing(JOBS.connect()) as conn:
             out = JOBS.prepare(conn, n=n)
-            # Every row shows pay, and a Workday row the skills to enter. Reading them opens each posting
-            # once; no key and no model are involved.
+            # Every row shows pay, and a Workday or Oracle row the skills to enter. Reading them opens each
+            # posting once; no key and no model are involved. It also asks whether each posting is still open.
             progress("Reading the postings…")
             JOBS.read_postings(conn, progress=lambda done, total: progress(
                 "Reading the postings: %d of %d…" % (done, total)))
@@ -708,7 +708,7 @@ class Api(object):
 
     @safe
     def jobs_skills(self, position):
-        """Read one Workday row's posting for the skills to enter. A page fetch, so off the UI thread."""
+        """Read one Workday or Oracle row's posting for the skills to enter. A page fetch, so off the UI thread."""
         try:
             position = int(position)
         except (TypeError, ValueError):

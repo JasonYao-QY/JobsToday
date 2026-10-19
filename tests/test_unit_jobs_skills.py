@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
-"""jobs/skills.py: which skills to type into a Workday application.
+"""jobs/skills.py: which skills to type into a Workday or Oracle Cloud application's Skills box.
 
-Three things are pinned here. Whose skill it is: only what the resume file names, the variant being sent
-first. Whether the posting names it: under the spellings postings use, and never because an ordinary word
-happens to look like a skill. And the list itself: the posting's skills first, never more than the limit.
+Three things are pinned here. Whose skill it is: only what a resume names, any of the variants, the one
+being sent first. Whether the posting names it: under the spellings postings use, and never because an
+ordinary word happens to look like a skill. And the list itself: the posting's skills first (required
+before preferred, earlier first), then the company's line of work, never more than the limit.
 """
 import os
 import sys
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -46,7 +48,15 @@ def named(listed, posting):
     return names(skills.recommend(posting, profile, "X", read_from="page")["skills"], posting=True)
 
 
-class WorkdayLinks(unittest.TestCase):
+class FormLinks(unittest.TestCase):
+
+    def test_oracle_cloud_has_a_skills_box_too(self):
+        url = "https://abcd.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/12345"
+        self.assertEqual(skills.form_of(url), "Oracle")
+        self.assertFalse(skills.is_workday(url))
+        self.assertEqual(skills.form_of("https://acme.wd5.myworkdayjobs.com/x/job/y"), "Workday")
+        self.assertIsNone(skills.form_of("https://jobs.lever.co/acme/1"))
+        self.assertIsNone(skills.form_of("https://oraclecloud.com.example.test/x"))
 
     def test_workday_hosts_whatever_stands_in_front(self):
         for url in ("https://acme.wd5.myworkdayjobs.com/AcmeExternalCareerSite/job/US-CA/SWE-Intern_JR1",
@@ -179,14 +189,23 @@ class TheList(unittest.TestCase):
         self.assertEqual(found["limit"], 10)
         self.assertEqual(len(skills.recommend(self.POSTING, PROFILE, "SWE", limit=3)["skills"]), 3)
 
-    def test_the_postings_skills_come_first_then_the_resume_in_its_own_order(self):
+    def test_the_postings_skills_come_first_required_before_preferred_then_the_resume(self):
         found = skills.recommend(self.POSTING, PROFILE, "SWE", read_from="page")
         self.assertEqual(names(found["skills"], posting=True),
-                         ["Python", "SQL", "React", "Docker", "AWS", "Go", "Pandas"])
+                         ["SQL", "Python", "React", "Docker", "AWS", "Go", "Pandas"])
         self.assertEqual(names(found["skills"], posting=False), ["TypeScript", "JavaScript", "C++"])
         self.assertEqual(found["matched"], 7)
-        self.assertIn("names the first 7", found["note"])
+        self.assertIn("names the first 7, required before preferred", found["note"])
         self.assertIn("your SWE resume", found["note"])
+
+    def test_a_preferred_heading_holds_until_the_next_heading_and_a_plus_counts_alone(self):
+        posting = "\n".join([
+            "About the team", "We build data tools in TypeScript.",
+            "Preferred Qualifications:", "Experience with Docker", "Familiarity with AWS",
+            "Minimum Qualifications:", "Python and SQL", "React experience is a plus.", "Strong C++ skills"])
+        found = skills.recommend(posting, PROFILE, "SWE", read_from="page")
+        self.assertEqual(names(found["skills"], posting=True),
+                         ["TypeScript", "Python", "SQL", "C++", "Docker", "AWS", "React"])
 
     def test_a_skill_from_another_variant_is_offered_when_the_posting_asks_for_it_and_marked(self):
         found = skills.recommend(self.POSTING, PROFILE, "SWE", read_from="page")
@@ -213,34 +232,70 @@ class TheList(unittest.TestCase):
         self.assertEqual(refused["read"], "unreadable")
         self.assertIn("could not be read", refused["note"])
 
-    def test_the_note_names_a_skill_the_resume_being_sent_does_not_carry(self):
+    def test_a_skill_on_any_variant_is_offered_without_a_warning(self):
+        # He enters every experience whatever resume is attached, so Go (on SWE-fin only) is his to enter.
         found = skills.recommend(self.POSTING, PROFILE, "SWE", read_from="page")
-        self.assertEqual(names(found["skills"], own=False), ["Go", "Pandas"])       # asked for; on other variants
-        self.assertEqual(found["note"], "The posting names the first 7. The rest are from your SWE resume, "
-                                        "in its order. Not on your SWE resume: Go, Pandas.")
+        self.assertEqual(names(found["skills"], own=False), ["Go", "Pandas"])
+        self.assertEqual(found["note"], "The posting names the first 7, required before preferred. "
+                                        "The rest are from your SWE resume, then your other resumes.")
+        self.assertNotIn("Not on", found["note"])
 
-    def test_the_note_says_so_when_the_fill_runs_into_his_other_resumes(self):
-        # The AIML variant names four skills, so six of the ten come from the others.
-        for text, read_from, lead in (("", None, "The posting has not been read yet, so these are from"),
-                                      ("", "unreadable", "The posting could not be read, so these are from"),
-                                      ("We use LangChain.", "page", "The posting names the first. The rest are from")):
+    def test_a_skill_no_resume_names_is_never_offered(self):
+        found = skills.recommend("Java, R, SAS, CUDA and ROS required.", PROFILE, "SWE", read_from="page")
+        self.assertEqual(found["matched"], 0)
+        for name in ("Java", "R", "SAS", "CUDA", "ROS"):
+            self.assertNotIn(name, names(found["skills"]))
+
+    def test_the_note_when_the_posting_was_not_read(self):
+        for text, read_from, lead in (("", None, "The posting has not been read yet."),
+                                      ("", "unreadable", "The posting could not be read.")):
             found = skills.recommend(text, PROFILE, "AIML", read_from=read_from)
-            others = names(found["skills"], own=False)
-            self.assertEqual((len(found["skills"]), len(others)), (10, 6), read_from)
-            self.assertEqual(found["note"], "%s your AIML resume and then your other resumes, in their order. "
-                                            "Not on your AIML resume: %s." % (lead, ", ".join(others)))
-
-    def test_a_list_wholly_from_the_resume_being_sent_says_nothing_more(self):
-        found = skills.recommend("", PROFILE, "SWE")
-        self.assertTrue(all(s["own"] for s in found["skills"]))
-        self.assertEqual(found["note"], "The posting has not been read yet, so these are from your SWE resume, "
-                                        "in its order.")
+            self.assertEqual(len(found["skills"]), 10)
+            self.assertEqual(found["note"], lead + " The rest are from your AIML resume, then your other resumes.")
 
     def test_a_short_resume_gives_a_short_list(self):
         tiny = {"variants": {"X": ["Skills: Python, SQL"]}}
         found = skills.recommend("Python and SQL", tiny, "X", read_from="page")
         self.assertEqual(names(found["skills"]), ["Python", "SQL"])
         self.assertEqual(found["note"], "The posting names all 2.")
+
+    def test_the_company_line_of_work_comes_after_the_posting_and_before_the_rest(self):
+        gpu = {"variants": {"SWE": ["Skills: Python, SQL, TypeScript, Docker",
+                                    "Project: wrote OpenCL and C/C++ kernels for an image filter on the GPU"],
+                            "Data": ["Skills: Pandas, NumPy"]}}
+        found = skills.recommend("You write Python every day.", gpu, "SWE", read_from="page", company="NVIDIA")
+        self.assertEqual(names(found["skills"])[:5], ["Python", "C++", "OpenCL", "GPU", "SQL"])
+        self.assertEqual(names(found["skills"], domain=True), ["C++", "OpenCL", "GPU"])
+        self.assertEqual(found["domain"], "GPU / hardware firm")
+        self.assertEqual(found["note"], "The posting names the first. Then C++, OpenCL and GPU for a GPU / "
+                                        "hardware firm. The rest are from your SWE resume, then your other resumes.")
+        # A posting that names ten of his skills by itself still leaves the line of work its places.
+        long_posting = "Python, SQL, TypeScript, Docker, C++ and GPU work. " * 3
+        many = {"variants": {"SWE": ["Skills: Python, SQL, TypeScript, Docker, Flask, React, Swift, Git, Linux, "
+                                    "NumPy, Pandas", "Project: wrote OpenCL and C/C++ kernels for an image filter on the GPU"]}}
+        listed = skills.recommend(long_posting + "Flask, React, Swift, Git, Linux, NumPy, Pandas.", many, "SWE",
+                                  read_from="page", company="NVIDIA")
+        self.assertIn("OpenCL", names(listed["skills"]))
+        self.assertEqual(len(listed["skills"]), 10)
+        self.assertEqual(listed["matched"], 9)
+        # Only what a resume names: a firm whose line of work wants a skill he does not list gets nothing.
+        plain = {"variants": {"SWE": ["Skills: Python, SQL"]}}
+        self.assertEqual(names(skills.recommend("", plain, "SWE", company="NVIDIA")["skills"], domain=True), [])
+
+    def test_the_domain_table_is_matched_by_name(self):
+        table = [("ladder firm", ["Python"], ["Initech Ladders"])]
+        with mock.patch.object(skills, "DOMAINS", table):
+            prof = {"variants": {"X": ["Skills: SQL, Python"]}}
+            self.assertEqual(names(skills.recommend("", prof, "X", company="Initech Ladders")["skills"]),
+                             ["Python", "SQL"])
+            self.assertEqual(names(skills.recommend("", prof, "X", company="Initech")["skills"]), ["SQL", "Python"])
+
+    def test_hugging_face_transformers_is_one_skill_however_it_is_written(self):
+        prof = {"variants": {"X": ["Skills: Hugging Face Transformers, PyTorch",
+                                   "Lab: built a chat interface on Hugging Face Transformers"]}}
+        inv = skills.inventory(prof, "X")
+        self.assertEqual([s["name"] for s in inv], ["Hugging Face Transformers", "PyTorch"])
+        self.assertEqual(inv[0]["key"], "Transformers")
 
     def test_no_resume_file_no_list(self):
         found = skills.recommend(self.POSTING, None, "SWE", read_from="page")

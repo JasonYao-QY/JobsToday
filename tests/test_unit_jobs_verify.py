@@ -55,6 +55,25 @@ class WhereAWorkdayPostingIsRead(unittest.TestCase):
             self.assertEqual(verify.page_url(url), (url, "html"), url)
 
 
+ORACLE = "https://abcd.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/12345"
+ORACLE_JSON = ("https://abcd.fa.us2.oraclecloud.com/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails"
+               "?expand=all&onlyData=true&finder=ById%3BId%3D%2212345%22%2CsiteNumber%3DCX_1")
+
+
+class WhereAnOracleCloudPostingIsRead(unittest.TestCase):
+    """Oracle Recruiting Cloud's candidate site is a JavaScript app too; its REST resource carries the
+    requisition, found by its id and the site's number."""
+
+    def test_the_candidate_site_link_becomes_the_requisition_resource(self):
+        preview = ORACLE.replace("/job/", "/requisitions/preview/")
+        for url in (ORACLE, ORACLE + "?utm_source=feed", preview):
+            self.assertEqual(verify.page_url(url), (ORACLE_JSON, "oracle"), url)
+
+    def test_other_oracle_pages_are_fetched_as_they_stand(self):
+        url = "https://abcd.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/jobs"
+        self.assertEqual(verify.page_url(url), (url, "html"))
+
+
 class _Reply(object):
     def __init__(self, body):
         self.body, self.headers = body, {"Content-Type": "application/json; charset=utf-8"}
@@ -106,6 +125,29 @@ class TheJsonIsThePosting(unittest.TestCase):
             self.assertEqual(page["text"], "")
             self.assertIn("no readable posting text", page["error"])
 
+
+    def test_an_oracle_requisition_gives_its_title_duties_and_qualifications(self):
+        body = json.dumps({"items": [{
+            "Title": "Software Engineer Intern", "PrimaryLocation": "Austin, TX",
+            "ExternalDescriptionStr": "<p>Join the platform team.</p>" + "<p>More about us.</p>" * 30,
+            "ExternalResponsibilitiesStr": "<ul><li>Build services in Go</li></ul>",
+            "ExternalQualificationsStr": "<p>Python and SQL.</p><p>Kubernetes is a plus.</p>",
+            "skills": [{"Skill": "Docker"}, {"Name": "Terraform"}, "junk"],
+        }], "count": 1}).encode("utf-8")
+        opener, asked = self._open(body)
+        page = verify.page_text(ORACLE, opener=opener)
+        self.assertEqual(asked, [(ORACLE_JSON, "application/json")])
+        self.assertEqual((page["kind"], page["readable"], page["error"]), ("oracle", True, None))
+        self.assertTrue(page["text"].startswith("Software Engineer Intern\nAustin, TX\nJoin the platform team."))
+        for bit in ("Build services in Go", "Python and SQL.\nKubernetes is a plus.", "Skills: Docker, Terraform"):
+            self.assertIn(bit, page["text"])
+
+    def test_an_oracle_reply_without_the_requisition_is_unreadable(self):
+        for body in (b'{"items": [], "count": 0}', b"{}", b"<html></html>"):
+            opener, _ = self._open(body)
+            page = verify.page_text(ORACLE, opener=opener)
+            self.assertFalse(page["readable"], body)
+            self.assertEqual(page["text"], "")
 
 
 class WhoIsChecked(unittest.TestCase):

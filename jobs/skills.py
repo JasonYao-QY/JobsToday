@@ -1,22 +1,35 @@
 # -*- coding: utf-8 -*-
-"""Skills to enter on a Workday application: at most ten, every one from the resume.
+"""Skills to enter on an application form with a Skills box (Workday, Oracle Cloud): at most ten, every one
+from his resumes.
 
-Workday's form has a Skills box: type a skill, pick it from the list, repeat. This answers "which ones"
-for one posting. The skills the posting names come first; the rest of the ten are filled from the resume
-in the resume's own order. Nothing is suggested that the resume file does not name, for the same reason
-a cover letter is written only from it: a skill on the form that no line of the resume backs is a claim
-he would have to defend in an interview.
+The form has a Skills box: type a skill, pick it from the list, repeat. This answers "which ones" for one
+posting. Nothing is suggested that no resume names, for the same reason a cover letter is written only from
+them: a skill on the form that no line of a resume backs is a claim he would have to defend in an interview.
+
+Which resumes. All five variants (his rule, 2026-10-19): he enters every experience on an application
+whatever resume is attached, so a skill on any variant is his to enter. The attached variant only breaks
+ties.
+
+The order of the ten:
+  1. the skills the posting names: those under a "preferred" / "nice to have" heading (or in a line that
+     calls itself a plus) after all the others, and within each group the one named earlier first
+  2. the skills the company's line of work asks for even when its posting does not name them (DOMAINS:
+     a GPU or hardware firm gets C++, OpenCL and GPU), when a resume names them. These keep their places
+     even when the posting alone names ten skills.
+  3. the attached variant's skills in its own order
+  4. the rest, from his other variants
 
 Pure. A URL, the posting's text and the resume profile in; a small dict out. No I/O, no network, no key.
 batch.py fetches the page and loads the profile (jobs-data/resume.json, the file letter.py reads).
 
+  form_of(url)                         "Workday", "Oracle" or None: does this application have a Skills box?
   is_workday(url)                      is this application on Workday?
-  inventory(profile, variant)          the skills his resume names, the variant he is sending first
+  inventory(profile, variant)          the skills his resumes name, the attached variant first
   recommend(text, profile, variant)    the dict a row carries
 
-Whose skill. A skill is his when the resume file names it: as an item of a "Skills:" line, or, for the
-names in KNOWN, anywhere in the resume's lines ("wrote an LLM helper" names LLM). KNOWN holds only
-names that are safe to spot in a sentence.
+Whose skill. A skill is his when a resume names it: as an item of a "Skills:" line, or, for the names in
+KNOWN, anywhere in a resume's lines ("wrote an LLM helper" names LLM). KNOWN holds only names that are
+safe to spot in a sentence.
 
 In the posting. A skill is in the posting when the posting names it under any spelling KNOWN lists
 ("Postgres" for PostgreSQL, "JS" for JavaScript). Names that are also ordinary words are matched in
@@ -24,24 +37,36 @@ their own capitals ("Swift", not a swift reply; "REST", not the rest of the team
 language would stand: in a list, or after "in". A skill KNOWN has never heard of is matched as written.
 """
 
+import bisect
 import re
 import urllib.parse
 
-__all__ = ["LIMIT", "KNOWN", "is_workday", "inventory", "recommend"]
+__all__ = ["LIMIT", "KNOWN", "DOMAINS", "form_of", "is_workday", "inventory", "recommend"]
 
 # The most he wants to type into the form.
 LIMIT = 10
 
-_WORKDAY_HOSTS = ("myworkdayjobs.com", "myworkdaysite.com", "myworkday.com")
+# Application sites whose form has a Skills box, by the host the posting link is on.
+_FORMS = (("Workday", ("myworkdayjobs.com", "myworkdaysite.com", "myworkday.com")),
+          ("Oracle", ("oraclecloud.com",)))
+
+
+def form_of(url):
+    """"Workday" or "Oracle" (Oracle Cloud's candidate site) for a posting whose application form has a
+    Skills box, whatever tenant or data centre stands in front of the host; None for any other."""
+    try:
+        host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return None
+    for name, hosts in _FORMS:
+        if any(host == h or host.endswith("." + h) for h in hosts):
+            return name
+    return None
 
 
 def is_workday(url):
     """True for a posting hosted on Workday, whatever the tenant or data centre in front of the host."""
-    try:
-        host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
-    except ValueError:
-        return False
-    return any(host == h or host.endswith("." + h) for h in _WORKDAY_HOSTS)
+    return form_of(url) == "Workday"
 
 
 # --------------------------------------------------------------------------
@@ -128,7 +153,11 @@ def _compile(pattern, cased):
 
 
 _TEXT = [(name, _compile(text, cased)) for name, text, cased, _ in KNOWN]
-_ITEM = [(name, re.compile(r"(?:%s)\Z" % (item or text), re.I)) for name, text, _, item in KNOWN]
+# How a "Skills:" item is recognised as one of KNOWN: its own item spelling, or any spelling a posting
+# uses. Both, so "Hugging Face Transformers" on a Skills line is Transformers, the same skill a bullet's
+# "Hugging Face Transformers" names, and is listed once.
+_ITEM = [(name, re.compile(r"(?:%s)\Z" % "|".join(p for p in (item, text) if p), re.I))
+         for name, text, _, item in KNOWN]
 _RX = dict(_TEXT)
 
 
@@ -232,10 +261,10 @@ def _inventory(profile, variant):
 
 
 def inventory(profile, variant):
-    """Every skill the resume file names -> [{"name", "key", "own"}], best first.
+    """Every skill his resumes name, all variants -> [{"name", "key", "own"}], the attached one first.
 
     own   True for a skill on the variant he is sending (or in the lines every variant shares), False
-          for one that only another variant carries. It is still his; it is just not on this page.
+          for one that only another variant carries. It is still his to enter; own only orders the list.
 
     Order: the variant's "Skills:" items as listed, then names its other lines mention, then the
     parenthesised sub-items ("AWS Cognito"), then the same three from his other variants. A skill is
@@ -245,61 +274,188 @@ def inventory(profile, variant):
 
 
 # --------------------------------------------------------------------------
+# the company's line of work
+
+# Skills a company's line of work asks for whether or not its posting names them (his rule, 2026-10-19).
+# (label, skills, companies); a company is matched by name, as the feed spells it. Only skills a resume
+# names are ever offered from here.
+DOMAINS = [
+    ("GPU / hardware firm", ["C++", "OpenCL", "GPU"], [
+        "NVIDIA", "AMD", "Intel", "Qualcomm", "Arm", "Micron", "Micron Technology", "Broadcom", "Marvell",
+        "Texas Instruments", "Analog Devices", "Cerebras", "Cerebras Systems", "Groq", "SambaNova",
+        "SambaNova Systems", "Tenstorrent", "Etched", "d-Matrix", "Lightmatter", "SiFive", "Synopsys",
+        "Cadence", "Cadence Design Systems", "Apple Silicon", "Samsung Semiconductor", "Graphcore",
+    ]),
+    ("trading firm", ["Python", "C++", "SQL"], [
+        "Citadel", "Citadel Securities", "Jane Street", "Two Sigma", "Hudson River Trading", "D. E. Shaw",
+        "Jump Trading", "Optiver", "IMC Trading", "Susquehanna International Group (SIG)",
+        "Susquehanna International Group", "DRW", "Tower Research Capital", "Five Rings", "Five Rings Capital",
+        "Radix Trading", "XTX Markets", "PDT Partners", "Renaissance Technologies", "Millennium",
+        "Millennium Management", "Point72", "AQR Capital Management", "Headlands Technologies",
+        "Akuna Capital", "Virtu Financial", "Chicago Trading Company", "Old Mission", "Belvedere Trading",
+        "DV Trading", "Voleon", "Arrowstreet Capital", "Squarepoint Capital", "Schonfeld", "Balyasny",
+        "Walleye Capital", "Geneva Trading", "Flow Traders", "Wolverine Trading", "Peak6",
+        "Garda Capital Partners", "Quantbot Technologies", "Brevan Howard", "Man Group", "Marshall Wace",
+        "WorldQuant", "G-Research", "Maven Securities", "Capula", "TransMarket Group", "Bridgewater",
+        "Bridgewater Associates", "Hudson Bay Capital", "Qube Research & Technologies",
+    ]),
+    ("AI lab", ["PyTorch", "Transformers"], [
+        "OpenAI", "Anthropic", "Google DeepMind", "DeepMind", "xAI", "Mistral AI", "Cohere", "Hugging Face",
+        "Perplexity", "Perplexity AI", "Together AI", "Character.AI", "Thinking Machines Lab",
+        "Safe Superintelligence", "Reflection AI", "Runway", "Stability AI", "Midjourney", "Inflection AI",
+        "Adept", "Reka", "Essential AI", "Magic", "Poolside",
+    ]),
+]
+
+
+def _plain_key(name):
+    return re.sub(r"[^a-z0-9]", "", (name or "").casefold())
+
+
+def _domain(company, company_key=None):
+    """(label, skills) of the company's line of work, or (None, [])."""
+    key = company_key or _plain_key
+    ck = key(company or "")
+    if not ck:
+        return None, []
+    for label, names, companies in DOMAINS:
+        if any(key(c) == ck for c in companies):
+            return label, names
+    return None, []
+
+
+# --------------------------------------------------------------------------
+# required before preferred
+
+# A heading (or the start of a sentence) that opens the preferred part of a posting.
+_PREFERRED = re.compile(
+    r"^\W*(?:preferred|desired|bonus|nice[- ]to[- ]haves?|pluses|good[- ]to[- ]haves?|ways to stand out"
+    r"|what (?:would|will|could) make you stand out|additional (?:preferred |desired )?(?:qualifications|skills)"
+    r"|(?:it(?:'s| is| would be) )?(?:a )?(?:plus|bonus)(?: points)?\b|extra credit|we(?:'d| would) love"
+    r"|even better|stand out)", re.I)
+# A heading that opens any other part: the requirements, the duties, the team.
+_OTHER = re.compile(
+    r"^\W*(?:minimum|basic|required|key|must[- ]haves?|core|requirements|qualifications|responsibilities"
+    r"|what you(?:'ll| will)? (?:need|bring|do|have|work on)|what we(?:'re| are) looking for|who you are"
+    r"|you (?:have|bring|will|are)|about (?:the|this|us|you)|the role|the team|the opportunity|benefits"
+    r"|compensation|pay|salary|why join|our team|job description|overview|duties|skills)\b", re.I)
+# A line or sentence that marks only itself as a plus: "Experience with CUDA is a plus."
+_A_PLUS = re.compile(r"\b(?:is|are|would be|a) (?:a )?(?:big |huge )?(?:plus|bonus)\b|\bpreferred\W*$"
+                     r"|\bnice to have\b", re.I)
+_SEGMENT = re.compile(r"[^\n.!?]*(?:[.!?]+|\n|$)")
+
+
+def _preferred_spans(text):
+    """[(start, end)] of the text that is preferred, not required: the segments (lines, sentences) under a
+    preferred heading until the next heading, and any segment that calls itself a plus."""
+    spans, preferred = [], False
+    for m in _SEGMENT.finditer(text or ""):
+        seg = m.group(0)
+        if not seg.strip():
+            continue
+        head = seg.split(":", 1)[0] if ":" in seg[:60] else (seg if len(seg.strip()) <= 60 else "")
+        if head and _PREFERRED.match(head):
+            preferred = True
+        elif head and _OTHER.match(head):
+            preferred = False
+        if preferred or _A_PLUS.search(seg):
+            spans.append((m.start(), m.end()))
+    return spans
+
+
+def _named_in_posting(inv, body):
+    """The inventory rows the posting names, ordered required before preferred and earlier first."""
+    spans = _preferred_spans(body)
+    starts = [a for a, _ in spans]
+
+    def preferred(pos):
+        i = bisect.bisect_right(starts, pos) - 1
+        return i >= 0 and spans[i][0] <= pos < spans[i][1]
+
+    found = []
+    for row in inv:
+        best = None
+        for m in row[3].finditer(body):
+            place = (1 if preferred(m.start()) else 0, m.start())
+            best = place if best is None or place < best else best
+            if place[0] == 0:
+                break                               # the first required mention is the earliest one
+        if best is not None:
+            found.append((best, row))
+    return [row for _, row in sorted(found, key=lambda x: x[0])]
+
+
+# --------------------------------------------------------------------------
 # the recommendation
 
-def _note(chosen, matched, variant, read_from):
-    """Where the list came from, in a sentence or two, and then by name any skill on it that the resume
-    he is sending does not carry. `chosen` is the list as _inventory rows, the posting's first."""
+def _note(matched, domain_used, domain_label, variant, read_from, chosen):
+    """Where the list came from, in a sentence or two."""
     if not chosen:
         return "The resume file names no skills, so there is nothing to suggest."
     mine = "your %s resume" % variant if variant else "your resume"
-    rest = chosen[matched:]
-    # The fill only runs past the resume he is sending when that one names fewer skills than the limit.
-    spills = bool(variant) and any(not own for _, _, own, _ in rest)
-    source = "%s and then your other resumes, in their order" % mine if spills else "%s, in its order" % mine
+    rest = len(chosen) - matched - len(domain_used)
+    bits = []
     if read_from == "page" and matched:
-        if not rest:
-            note = "The posting names all %d." % matched if matched > 1 else "The posting names it."
+        if matched == len(chosen):
+            bits.append("The posting names all %d." % matched if matched > 1 else "The posting names it.")
         else:
-            note = "The posting names the first%s. The rest are from %s." % (
-                " %d" % matched if matched > 1 else "", source)
+            bits.append("The posting names the first %d, required before preferred." % matched if matched > 1
+                        else "The posting names the first.")
     else:
-        lead = {"page": "The posting names none of the skills on your resume",
+        lead = {"page": "The posting names none of the skills on your resumes",
                 "unreadable": "The posting could not be read"}.get(read_from, "The posting has not been read yet")
-        note = "%s, so these are from %s." % (lead, source)
-    others = [name for name, _, own, _ in chosen if not own]
-    if variant and others:
-        note += " Not on %s: %s." % (mine, ", ".join(others))
-    return note
+        bits.append("%s." % lead)
+    if domain_used:
+        bits.append("%s %s for a %s." % ("Then" if bits and matched else "First", _joined(domain_used),
+                                         domain_label))
+    if rest > 0:
+        bits.append("The rest are from %s, then your other resumes." % mine)
+    return " ".join(bits)
 
 
-def recommend(text, profile, variant, limit=LIMIT, read_from=None):
+def _joined(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def recommend(text, profile, variant, limit=LIMIT, read_from=None, company="", company_key=None):
     """The skills to enter for one posting.
 
-    text       the posting's text; "" or None when it has not been read or could not be
-    profile    the resume file as letter.load_profile returns it
-    variant    the resume variant the ranker picked for the row ("SWE", "Data", ...)
-    read_from  where `text` came from: "page", "unreadable" (a fetch that failed) or None (not tried).
-               Stored so the caller knows what has been attempted, as pay.expected does.
+    text         the posting's text; "" or None when it has not been read or could not be
+    profile      the resume file as letter.load_profile returns it
+    variant      the resume variant the ranker picked for the row ("SWE", "Data", ...); it breaks ties
+    read_from    where `text` came from: "page", "unreadable" (a fetch that failed) or None (not tried).
+                 Stored so the caller knows what has been attempted, as pay.expected does.
+    company      the posting's company, for DOMAINS; company_key how names are compared (batch.py passes
+                 the tracker's)
 
-    -> {"skills": [{"name", "posting", "own"}], "matched", "limit", "variant", "read", "note"}
-       skills   at most `limit`. Those the posting names first, each group in the resume's order.
-                posting: the posting names it. own: it is on the variant he is sending.
+    -> {"skills": [{"name", "posting", "domain", "own"}], "matched", "limit", "variant", "read", "domain",
+        "note"}
+       skills   at most `limit`, in the order the module docstring gives. posting: the posting names it.
+                domain: it is there for the company's line of work. own: it is on the attached variant.
        matched  how many of `skills` the posting names
-       note     where the list came from, and by name any skill on it that `variant` does not carry
+       domain   the company's line of work when DOMAINS knows it, else None
+       note     where the list came from
     """
     limit = max(1, int(limit))
     inv = _inventory(profile, variant)
     body = text or ""
-    named = [s for s in inv if body and s[3].search(body)]
-    # Fill from the resume he is sending; his other variants only once that runs out.
-    rest = [s for s in inv if s not in named]
-    rest = [s for s in rest if s[2]] + [s for s in rest if not s[2]]
-    chosen = (named + rest)[:limit]
-    matched = min(len(named), limit)
+    named = _named_in_posting(inv, body) if body else []
+    label, wanted = _domain(company, company_key)
+    by_key = {row[1]: row for row in inv}
+    domain = [by_key[k] for k in wanted if k in by_key and by_key[k] not in named]
+    # A long posting can name ten of his skills by itself. The company's line of work still gets its
+    # places (up to a third of the list): NVIDIA's posting names C++ and GPU but not OpenCL, and OpenCL is
+    # the point of his GPU project.
+    domain = domain[:limit // 3]
+    named = named[:limit - len(domain)]
+    rest = [row for row in inv if row not in named and row not in domain]
+    rest = [row for row in rest if row[2]] + [row for row in rest if not row[2]]
+    chosen = (named + domain + rest)[:limit]
+    matched = len(named)
+    domain_used = [row[0] for row in chosen[matched:matched + len(domain)] if row in domain]
     return {
-        "skills": [{"name": name, "posting": i < matched, "own": own}
-                   for i, (name, _, own, _) in enumerate(chosen)],
+        "skills": [{"name": name, "posting": i < matched, "domain": (name, key, own, rx) in domain, "own": own}
+                   for i, (name, key, own, rx) in enumerate(chosen)],
         "matched": matched, "limit": limit, "variant": variant or "", "read": read_from,
-        "note": _note(chosen, matched, variant, read_from),
+        "domain": label, "note": _note(matched, domain_used, label, variant, read_from, chosen),
     }
