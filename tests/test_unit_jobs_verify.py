@@ -120,6 +120,59 @@ class WhoIsChecked(unittest.TestCase):
             self.assertIn("- Master's student (graduation date not given).\n", verify.system_prompt())
 
 
+class TheVerdictsStance(unittest.TestCase):
+    """The verifier's answer under the 2026-10-19 rules: only a red-class failure makes eligible False, and
+    its work-authorization stance stands only as far as its own quote bears it out. Fictional postings."""
+
+    def answer(self, checks=None, work_auth=None):
+        base = {c: {"ok": True, "evidence": ""} for c in verify.CHECKS}
+        base.update(checks or {})
+        body = {"checks": base, "pay": None, "summary": "Read."}
+        if work_auth is not None:
+            body["work_auth"] = work_auth
+        return verify.LLMVerifier("k", transport=lambda p: None).parse(
+            {"content": [{"type": "text", "text": json.dumps(body)}]})
+
+    def test_failing_sponsorship_alone_does_not_make_it_ineligible(self):
+        v = self.answer({"sponsorship": {"ok": False, "evidence": "Visa sponsorship is not available."}},
+                        {"stance": "no_sponsorship", "evidence": "Visa sponsorship is not available."})
+        self.assertIs(v["eligible"], True)
+        self.assertEqual(v["stance"]["stance"], "yellow")
+
+    def test_a_citizenship_rule_or_a_hard_gate_does(self):
+        v = self.answer({"citizenship": {"ok": False, "evidence": "U.S. citizenship required."}},
+                        {"stance": "not_eligible", "evidence": "U.S. citizenship required."})
+        self.assertEqual((v["eligible"], v["stance"]["stance"]), (False, "red"))
+        self.assertIs(self.answer({"graduation": {"ok": False, "evidence": "Graduating by May 2027."}})["eligible"], False)
+
+    def test_f1_students_excluded_by_name_is_red(self):
+        q = "Students on CPT or OPT are not eligible for this program."
+        v = self.answer(work_auth={"stance": "not_eligible", "evidence": q})
+        self.assertEqual((v["eligible"], v["stance"]["stance"], v["stance"]["evidence"]), (False, "red", q))
+
+    def test_a_red_answer_its_quote_does_not_bear_out_is_not_red(self):
+        v = self.answer(work_auth={"stance": "not_eligible",
+                                   "evidence": "All applicants must be authorized to work in the United States."})
+        self.assertEqual(v["stance"]["stance"], "gray")
+        self.assertIs(v["eligible"], True)
+
+    def test_green_stands_when_the_quote_is_not_worse(self):
+        v = self.answer(work_auth={"stance": "sponsors", "evidence": "CPT/OPT candidates welcome."})
+        self.assertEqual(v["stance"]["stance"], "green")
+
+    def test_the_name_carries_the_new_prompt_and_the_current_small_model(self):
+        name = verify.LLMVerifier("k").name
+        self.assertTrue(name.endswith("/p2"), name)
+        self.assertIn("haiku-5-5", name)
+
+    def test_the_answer_has_the_whole_budget(self):
+        sent = []
+        verify.LLMVerifier("k", transport=lambda p: sent.append(p) or {"content": []}).verify(
+            {"company": "Acme", "title": "Intern"}, "Posting text.")
+        self.assertEqual(sent[0]["thinking"], {"type": "disabled"})     # thinking would eat the budget
+        self.assertGreaterEqual(sent[0]["max_tokens"], 1200)
+
+
 LONG = ("This internship is for Summer 2027 in New York. Open to Master's students "
         "graduating between December 2026 and June 2028. ") * 8
 
@@ -208,8 +261,9 @@ class LLM(unittest.TestCase):
         self.assertEqual(out["checks"]["citizenship"]["evidence"], "Must be a US citizen")
 
     def test_silence_is_unknown_not_pass(self):
+        # Silence on a check that can rule a posting out. Sponsorship alone no longer can (see TheVerdictsStance).
         v = verify.LLMVerifier("k", transport=lambda p: answer(
-            {"sponsorship": {"ok": None, "evidence": ""}}))
+            {"citizenship": {"ok": None, "evidence": ""}}))
         self.assertIsNone(v.verify({}, LONG)["eligible"])
 
     def test_garbage_answer(self):

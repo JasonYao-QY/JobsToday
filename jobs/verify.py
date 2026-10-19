@@ -19,7 +19,13 @@ A verdict:
   {eligible: True | False | None,        None = could not tell
    checks: {term, degree, graduation, class_standing, sponsorship,
             citizenship, location, clearance}: {ok: bool|None, evidence: str},
+   stance: {stance: green|yellow|red|gray, evidence: str, said: str},
    pay: str | None, summary: str, verifier: str}
+
+Only a red-class failure makes eligible False (owner decision, 2026-10-19): a hard gate (term, degree,
+graduation window, class standing, location), a citizenship / residency / US-person rule, a clearance, or a
+posting that excludes F-1 / CPT / OPT students by name. A posting that will not sponsor is yellow: CPT is
+still possible, so failing the sponsorship check alone leaves eligible as the other checks say.
 """
 
 import hashlib
@@ -32,9 +38,11 @@ import urllib.parse
 import urllib.request
 
 import env
+import workauth
 
 __all__ = [
     "CHECKS",
+    "HARD_CHECKS",
     "Verifier",
     "NullVerifier",
     "LLMVerifier",
@@ -193,6 +201,7 @@ def text_hash(text):
 def _unknown(summary, verifier):
     return {"eligible": None,
             "checks": {c: {"ok": None, "evidence": ""} for c in CHECKS},
+            "stance": {"stance": "gray", "evidence": "", "said": "unclear"},
             "pay": None, "summary": summary, "verifier": verifier}
 
 
@@ -216,18 +225,28 @@ class NullVerifier(Verifier):
         return _unknown("Not verified.", self.name)
 
 
-_PROMPT_VERSION = 1
+# Bumped whenever the prompt or the reading of its answer changes: the verifier's name carries it, and the
+# name is half of the cache key, so every cached verdict is read again under the new rules.
+_PROMPT_VERSION = 2
+
+# The checks a "no" on which rules him out. Sponsorship is not one of them: a posting that will not sponsor
+# is yellow, and he can still intern on CPT.
+HARD_CHECKS = ("term", "degree", "graduation", "class_standing", "location", "citizenship", "clearance")
+
+# The verifier's words for the four stances (workauth.py has the definitions).
+_STANCE_WORD = {"sponsors": "green", "no_sponsorship": "yellow", "not_eligible": "red", "unclear": "gray"}
 
 _SYSTEM = """You check internship postings against one candidate's eligibility.
-Answer only from the posting text. Quote short evidence. If the text does not
-say, the answer is null, not a guess.
+Answer only from the posting text. Quote short evidence, copied word for word from the posting. If the text
+does not say, the answer is null, not a guess.
 
 The candidate:
 - {candidate}.
-- On an F-1 visa: needs CPT/OPT; cannot accept roles requiring US citizenship,
-  permanent residency, a security clearance, or "no sponsorship now or in future".
-- Wants a Summer 2027 internship in the United States. Not a January, spring,
-  fall or multi-season co-op start.
+- On an F-1 visa; he would do the internship on CPT, which is work authorization. A posting that will not
+  sponsor a visa, now or later, does NOT rule him out by itself. He IS ruled out by: a requirement of US
+  citizenship, permanent residency (green card) or US-person status (ITAR/EAR); a security clearance; or a
+  posting that explicitly excludes F-1, J-1, CPT or OPT students.
+- Wants a Summer 2027 internship in the United States. Not a January, spring, fall or multi-season co-op start.
 
 Return one JSON object and nothing else:
 {"checks": {
@@ -235,13 +254,19 @@ Return one JSON object and nothing else:
    "degree":         {"ok": ..., "evidence": "..."},   // Master's students eligible?
    "graduation":     {"ok": ..., "evidence": "..."},   // window includes his graduation?
    "class_standing": {"ok": ..., "evidence": "..."},   // no freshman/sophomore/junior/undergrad-only/early-career gate?
-   "sponsorship":    {"ok": ..., "evidence": "..."},   // F-1 CPT/OPT acceptable?
-   "citizenship":    {"ok": ..., "evidence": "..."},   // no citizenship/GC requirement?
+   "sponsorship":    {"ok": ..., "evidence": "..."},   // false = will not sponsor now or later (CPT still possible)
+   "citizenship":    {"ok": ..., "evidence": "..."},   // false = citizenship / permanent residency / US-person rule
    "location":       {"ok": ..., "evidence": "..."},   // a US location?
    "clearance":      {"ok": ..., "evidence": "..."}},  // no clearance / defense requirement?
+ "work_auth": {"stance": "sponsors" | "no_sponsorship" | "not_eligible" | "unclear",
+               "evidence": "the posting's own sentence, word for word, or empty"},
  "pay": "hourly or salary range as written, or null",
  "summary": "one sentence"}
 ok=true means the candidate passes that check; false means the text rules him out.
+work_auth.stance: sponsors = offers visa sponsorship or welcomes F-1/CPT/OPT/international students;
+no_sponsorship = will not sponsor now or later, no H-1B, or "authorized to work without sponsorship";
+not_eligible = citizenship, permanent residency, US-person, clearance, or F-1/J-1/CPT/OPT excluded by name;
+unclear = nothing said, only "must be authorized to work in the US", or hedged wording ("may require").
 """
 
 def api_error(e):
@@ -281,7 +306,8 @@ class LLMVerifier(Verifier):
     dependency-free). The key is passed in by batch.py from the jobs-only
     setting and is never logged, stored or returned."""
 
-    def __init__(self, api_key, model="claude-haiku-4-5-20251001", transport=None,
+    # Haiku 4.5 reached its earliest retirement date on 2026-10-15; Haiku 5.5 is the current small model.
+    def __init__(self, api_key, model="claude-haiku-5-5", transport=None,
                  max_chars=24000, timeout=60):
         if not api_key:
             raise ValueError("LLMVerifier needs an API key")
@@ -308,7 +334,11 @@ class LLMVerifier(Verifier):
         user = "Company: %s\nRole: %s\nListed cities: %s\n\nPosting text:\n%s" % (
             entry.get("company"), entry.get("title"),
             entry.get("city") or "", (text or "")[:self.max_chars])
-        payload = {"model": self.model, "max_tokens": 900, "system": system_prompt(),
+        # Haiku 5.5 thinks before it answers unless told not to. On 2026-10-19 that took 400-600 of the 900
+        # tokens and cut two answers in three off before the JSON closed, so nothing was ever cached. A
+        # checklist read from the posting needs no thinking, and the room goes to the answer.
+        payload = {"model": self.model, "max_tokens": 1200, "thinking": {"type": "disabled"},
+                   "system": system_prompt(),
                    "messages": [{"role": "user", "content": user}]}
         try:
             resp = self._transport(payload)
@@ -340,12 +370,47 @@ class LLMVerifier(Verifier):
             ok = x.get("ok") if isinstance(x, dict) else None
             checks[c] = {"ok": ok if ok in (True, False) else None,
                          "evidence": str((x.get("evidence") if isinstance(x, dict) else "") or "")[:300]}
-        oks = [checks[c]["ok"] for c in CHECKS]
-        eligible = False if False in oks else (True if all(o is True for o in oks) else None)
+        stance = _stance(data.get("work_auth"), checks)
+        hard = [checks[c]["ok"] for c in HARD_CHECKS]
+        if False in hard or stance["stance"] == "red":
+            eligible = False
+        elif all(o is True for o in hard):
+            eligible = True
+        else:
+            eligible = None
         pay = data.get("pay")
-        return {"eligible": eligible, "checks": checks,
+        return {"eligible": eligible, "checks": checks, "stance": stance,
                 "pay": pay if isinstance(pay, str) and pay.strip() else None,
                 "summary": str(data.get("summary") or "")[:300], "verifier": self.name}
+
+
+def _stance(raw, checks):
+    """The verifier's work-authorization answer -> {"stance", "evidence", "said"}.
+
+    Its stance is taken only as far as its own quote bears it out, read by workauth.py: a red answer whose
+    quote does not read red would hide a posting on the model's word alone, and only red hides anything.
+    So a red or yellow answer is kept when the quote reads at least that severe; otherwise the quote's own
+    reading stands (gray when it says nothing). A green answer is kept when the quote is not worse. With no
+    work_auth block at all (an answer in the old shape), a failed citizenship or clearance check whose quote
+    reads red is the evidence."""
+    raw = raw if isinstance(raw, dict) else {}
+    said = _STANCE_WORD.get(str(raw.get("stance") or "").strip().lower(), "")
+    evidence = str(raw.get("evidence") or "")[:300]
+    if not evidence:
+        for name in ("citizenship", "clearance", "sponsorship"):
+            c = checks.get(name) or {}
+            if c.get("ok") is False and c.get("evidence"):
+                evidence = c["evidence"]
+                break
+    read = workauth.stance(evidence)["stance"] if evidence else "gray"
+    order = workauth.STANCES
+    if said in ("red", "yellow"):
+        final = said if order.index(read) <= order.index(said) else read
+    elif said == "green":
+        final = "green" if read in ("green", "gray") else read
+    else:
+        final = read
+    return {"stance": final, "evidence": evidence, "said": said or "unclear"}
 
 
 # --------------------------------------------------------------------------

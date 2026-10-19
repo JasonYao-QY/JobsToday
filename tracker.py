@@ -27,6 +27,7 @@ import re
 import time
 import uuid
 
+import workauth
 from env import name_tokens
 
 STAGES = ["applied", "oa", "oa_done", "interview", "offer"]
@@ -402,7 +403,7 @@ WORK_AUTH_CHOICES = ("yes", "no")      # the hand override; empty means "work it
 
 
 def work_auth_block(a, posting=None):
-    """Why this application's company should not be applied to again, or None.
+    """Why this application's company should not be applied to again, or should carry a yellow chip, or None.
 
     Rejection mail almost never names a reason, so the email alone would say "no" nearly every time.
     Three things are looked at, most certain first:
@@ -416,8 +417,14 @@ def work_auth_block(a, posting=None):
                  row on the Jobs tab the application was reported from. This one is an inference: the
                  rejection does not say why, the posting says who was never going to get through.
 
+    Each block has a stance (owner decision, 2026-10-19). "red" when the reason is citizenship, a
+    clearance, or F-1 / CPT / OPT students excluded by name, or you marked it: the company goes on the
+    do-not-apply list. "yellow" when it is sponsorship alone: the company is not banned, its postings carry
+    a yellow chip. A sentence recorded under an older reading is read again, so its kind follows the rules
+    in force now.
+
     posting   {"kind", "text"} for the posting this application went to, or None. Only jobs/ knows it.
-    -> {"source", "kind", "text", "date"}; text is the sentence relied on, "" for a manual block.
+    -> {"source", "kind", "text", "date", "stance"}; text is the sentence relied on, "" for a manual block.
     """
     man = (a.get("manual") or {}).get("work_auth")
     if man == "no":
@@ -426,20 +433,28 @@ def work_auth_block(a, posting=None):
     rejections = [e for e in evs if e.get("kind") == "rejection"]
     when = rejections[-1].get("date", "") if rejections else last_date(a)
     if man == "yes":
-        return {"source": "manual", "kind": "", "text": "", "date": when}
+        return {"source": "manual", "kind": "", "text": "", "date": when, "stance": "red"}
+
+    def block(source, kind, text, date, read):
+        again = read(text) if text else None
+        kind = (again or {}).get("kind") or kind or "sponsorship"
+        return {"source": source, "kind": kind, "text": text, "date": date, "stance": workauth.stance_of(kind)}
+
     for e in rejections:
         if e.get("work_auth"):
-            return {"source": "email", "kind": e.get("work_auth_kind") or "", "text": e["work_auth"],
-                    "date": e.get("date", "")}
+            return block("email", e.get("work_auth_kind"), e["work_auth"], e.get("date", ""), workauth.reason)
     view = derive(a)
     if view["status"] != "rejected" or view["stage"] != "applied":
         return None                     # still open, or it got as far as an assessment: not a screen-out
     quoted = next((e for e in evs if e.get("kind") != "rejection" and e.get("work_auth")), None)
     if quoted:
-        return {"source": "posting", "kind": quoted.get("work_auth_kind") or "", "text": quoted["work_auth"],
-                "date": when}
+        b = block("posting", quoted.get("work_auth_kind"), quoted["work_auth"], when, workauth.restriction)
+        if b["stance"] in ("red", "yellow"):
+            return b
     if posting and posting.get("text"):
-        return {"source": "posting", "kind": posting.get("kind") or "", "text": posting["text"], "date": when}
+        b = block("posting", posting.get("kind"), posting["text"], when, workauth.restriction)
+        if b["stance"] in ("red", "yellow"):
+            return b
     return None
 
 

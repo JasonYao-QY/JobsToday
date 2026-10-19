@@ -438,13 +438,19 @@ def set_row_detail(conn, batch_id, position, key, value):
 
 
 def shown_history(conn, listing_keys):
-    """Every time any of these listings was shown: batch, position, status."""
+    """Every time any of these listings was shown: batch, position, status, and the row's detail (it says
+    why a row that was taken out went)."""
     keys = list(listing_keys)
     if not keys:
         return []
-    q = ("SELECT batch_id, position, listing_key, company, title, status FROM shown"
+    q = ("SELECT batch_id, position, listing_key, company, title, status, detail FROM shown"
          " WHERE listing_key IN (%s) ORDER BY batch_id, position" % ",".join("?" * len(keys)))
-    return [dict(r) for r in conn.execute(q, keys)]
+    out = []
+    for r in conn.execute(q, keys):
+        d = dict(r)
+        d["detail"] = json.loads(d["detail"]) if d["detail"] else None
+        out.append(d)
+    return out
 
 
 def first_seen(conn, variant_ids):

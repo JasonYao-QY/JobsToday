@@ -4,6 +4,10 @@
 Rejection mail almost never says why, so work_auth_block() cannot stop at the email. These tests pin the
 three ways it can answer yes, in the order it trusts them (your own say, the email's words, a posting that
 would not sponsor plus a rejection with nothing in between), and the cases that must stay a no.
+
+Each answer carries a stance (owner decision, 2026-10-19): red when the reason is citizenship, a clearance
+or F-1 students excluded by name, or he marked it himself (the company is banned); yellow when it is
+sponsorship alone (the company is marked, not banned).
 """
 import os
 import sys
@@ -53,21 +57,29 @@ class TheRule(unittest.TestCase):
         said = ev("rejection", "2026-09-11", work_auth="We are unable to sponsor work visas for this role.",
                   work_auth_kind="sponsorship")
         self.assertEqual(self.block(app(APPLIED, said)),
-                         {"source": "email", "kind": "sponsorship", "date": "2026-09-11",
+                         {"source": "email", "kind": "sponsorship", "date": "2026-09-11", "stance": "yellow",
                           "text": "We are unable to sponsor work visas for this role."})
 
     def test_the_emails_own_words_count_even_after_an_interview(self):
         said = ev("rejection", "2026-10-01", work_auth="This role requires U.S. citizenship.",
                   work_auth_kind="citizenship")
         got = self.block(app(APPLIED, ev("interview", "2026-09-20"), said))
-        self.assertEqual((got["source"], got["kind"]), ("email", "citizenship"))
+        self.assertEqual((got["source"], got["kind"], got["stance"]), ("email", "citizenship", "red"))
+
+    def test_a_reason_recorded_under_the_old_reading_is_read_again(self):
+        # Recorded as "sponsorship" before F-1 exclusions had a kind of their own.
+        said = ev("rejection", "2026-09-11", work_auth="Unfortunately we are unable to hire students on CPT "
+                                                       "or OPT for this program.", work_auth_kind="sponsorship")
+        got = self.block(app(APPLIED, said))
+        self.assertEqual((got["kind"], got["stance"]), ("f1", "red"))
 
     # ---- the posting would not sponsor, and nothing came in between ----
 
     def test_a_posting_quoted_in_the_confirmation_plus_a_bare_rejection_is_a_block(self):
         confirmed = ev("applied", "2026-09-10", work_auth=NO_SPONSOR, work_auth_kind="sponsorship")
         self.assertEqual(self.block(app(confirmed, REJECTED)),
-                         {"source": "posting", "kind": "sponsorship", "text": NO_SPONSOR, "date": "2026-09-11"})
+                         {"source": "posting", "kind": "sponsorship", "text": NO_SPONSOR, "date": "2026-09-11",
+                          "stance": "yellow"})
 
     def test_the_posting_as_the_jobs_tab_read_it_counts_the_same(self):
         got = self.block(app(APPLIED, REJECTED), posting=POSTING)
@@ -92,7 +104,7 @@ class TheRule(unittest.TestCase):
 
     def test_yes_by_hand_is_a_block_whatever_the_mail_says(self):
         got = self.block(app(APPLIED, work_auth="yes"))
-        self.assertEqual((got["source"], got["text"]), ("manual", ""))
+        self.assertEqual((got["source"], got["text"], got["stance"]), ("manual", "", "red"))
 
     def test_no_by_hand_lifts_any_block(self):
         said = ev("rejection", "2026-09-11", work_auth="We are unable to sponsor.", work_auth_kind="sponsorship")

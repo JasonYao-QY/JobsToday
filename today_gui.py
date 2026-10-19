@@ -564,11 +564,13 @@ class Api(object):
         # Whether a rejection was over a visa is the tracker's rule, but one of its inputs (what the
         # posting said) is known only to jobs/, so the answer is asked for there.
         blocks = _work_auth(JOBS.work_auth_blocks, {})
+        stances = _work_auth(JOBS.app_stances, {})          # one eligibility color per application
         rows = []
         for a in tr["apps"]:
             r = TR.derive(a)
             r["ckey"] = TR.company_key(r["company"])
             r["block"] = blocks.get(a["id"])
+            r["stance"] = stances.get(a["id"])
             for e in r["events"]:
                 e["date_fmt"] = short_date(e["date"])
             for k in ("applied", "last", "stage_date", "ended"):
@@ -771,6 +773,15 @@ class Api(object):
         if p.returncode != 0:
             raise UserError("could not reach the clipboard")
         return {"copied": len(text)}
+
+    @safe
+    def jobs_keep(self, position, keep=True):
+        """Keep a red row in the batch anyway (or undo that). The chip stays red with its evidence."""
+        try:
+            position = int(position)
+        except (TypeError, ValueError):
+            raise UserError("which row?")
+        return self._jobs_call(JOBS.keep_row, position, bool(keep), writes=True)
 
     @safe
     def jobs_report_through(self, position):

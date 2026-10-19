@@ -25,9 +25,9 @@ from jobs import batch, state                               # noqa: E402
 from tests._jobs import NEW, NOW, JobsHomeTest, posting     # noqa: E402
 
 WORKDAY = "https://acme.wd5.myworkdayjobs.com/Careers/job/Denver-CO/Software-Engineer-Intern_R1"
-NO_SPONSOR = "Visa sponsorship is not available for this position."
+CITIZENS = "This position requires U.S. citizenship."
 PAGE = ("About the role. You will work with engineers on real systems and ship code that matters. " * 5
-        + "\nYou have used Python and SQL.\n" + NO_SPONSOR)
+        + "\nYou have used Python and SQL.\n" + CITIZENS)
 
 
 def fetch(url, timeout=None):
@@ -55,11 +55,12 @@ class ApiHome(JobsHomeTest):
         self.api = today_gui.Api()
 
     def applied_and_rejected(self):
-        """One Workday posting applied to through the tab, then a bare rejection from that company."""
+        """One Workday posting applied to through the tab before its page was read, the page read after
+        (it wants a citizen: red), then a bare rejection from that company."""
         conn = self.conn()
         self.prepare(conn)
-        batch.read_postings(conn)
         self.assertEqual(self.api.jobs_report_through(1)["reported"], 1)
+        batch.read_applied(conn)
         tr = tracker.load(self.home)
         tracker.ingest(tr, {"key": "m-rej", "kind": "rejection", "date": "2026-10-05", "company": "Acme Widgets",
                             "role": "Software Engineer Intern", "subject": "Update", "link": "", "account": "",
@@ -90,7 +91,7 @@ class TheJobsTab(ApiHome):
         self.applied_and_rejected()
         bans = self.api.jobs_state()["bans"]
         self.assertEqual([(b["company"], b["source"], b["text"]) for b in bans],
-                         [("Acme Widgets", "posting", NO_SPONSOR)])
+                         [("Acme Widgets", "posting", CITIZENS)])
 
 
 class Prepare(ApiHome):
@@ -105,8 +106,8 @@ class Prepare(ApiHome):
             out = self.api._jobs_prepare_work(said.append, 5)
         self.assertEqual(out["kind"], "prepare")
         self.assertTrue(any(line.startswith("Reading the postings you applied to: 1 of 1") for line in said), said)
-        self.assertEqual(state.applied_rows(conn)[0]["detail"]["workauth"],
-                         {"kind": "sponsorship", "text": NO_SPONSOR, "read": "page"})
+        w = state.applied_rows(conn)[0]["detail"]["workauth"]
+        self.assertEqual((w["stance"], w["kind"], w["text"], w["read"]), ("red", "citizenship", CITIZENS, "page"))
         del said[:]
         with mock.patch.object(batch, "prepare", lambda conn, n=20: real(conn, n=n, fetch=False, now=NOW)):
             self.api._jobs_prepare_work(said.append, 5)
@@ -121,8 +122,8 @@ class TheApplicationsTab(ApiHome):
     def test_an_application_that_closed_its_company_says_so_and_why(self):
         self.applied_and_rejected()
         a = self.app()
-        self.assertEqual((a["block"]["source"], a["block"]["text"]), ("posting", NO_SPONSOR))
-        self.assertIn("the posting says: no visa sponsorship", a["block"]["why"])
+        self.assertEqual((a["block"]["source"], a["block"]["text"], a["block"]["stance"]), ("posting", CITIZENS, "red"))
+        self.assertIn("the posting says: citizens or permanent residents only", a["block"]["why"])
         self.assertEqual(a["work_auth_manual"], "")
 
     def test_an_ordinary_application_carries_no_block(self):
@@ -166,8 +167,8 @@ class TheMailScan(ApiHome):
     def test_the_scan_reports_the_companies_it_just_closed(self):
         conn = self.conn()
         self.prepare(conn)
-        batch.read_postings(conn)
         self.api.jobs_report_through(1)
+        batch.read_applied(conn)
 
         def scan_all(cfg, progress=None, history=False):
             # What a real scan does when the rejection arrives: one more event in the tracker.

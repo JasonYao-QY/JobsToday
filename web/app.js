@@ -276,6 +276,41 @@ function renderInbox() {
   }
 }
 
+/* ---------- eligibility colors (one stance per posting row and per application) ---------- */
+// Decided in jobs/batch.py and workauth.py: green sponsors, yellow will not sponsor (CPT still possible),
+// red not eligible (the only one that keeps a posting out), gray unclear. This only draws the chip.
+const STANCES = ["green", "yellow", "red", "gray"];
+const STANCE_WORD = { green: "sponsors", yellow: "no sponsorship", red: "not eligible", gray: "unclear" };
+const SOURCE_WORD = { posting: "the posting", verifier: "the verifier", rejection: "a rejection", mail: "the mail",
+  manual: "you", cap: "the cap list", filter: "the listing" };
+
+function stanceTitle(st) {
+  const lines = [STANCE_WORD[st.stance] + ": " + st.why + (st.kept ? " (you kept it anyway)" : "")];
+  for (const e of st.evidence || []) if (e.text) lines.push("[" + STANCE_WORD[e.stance] + "] “" + e.text + "”" + (e.source ? " (" + (SOURCE_WORD[e.source] || e.source) + ")" : ""));
+  return lines.join("\n");
+}
+function stanceChip(st) {
+  if (!st) return null;
+  return h("span", { class: "ea ea-" + st.stance + (st.kept ? " kept" : ""), title: stanceTitle(st) },
+    STANCE_WORD[st.stance] + (st.kept ? " · kept" : ""));
+}
+function stanceLegend(note) {
+  return h("div", { class: "ealegend" }, ...STANCES.map((k) => h("span", { class: "ea ea-" + k }, STANCE_WORD[k])),
+    h("span", {}, note || "Only red keeps a posting out. Hover a chip for the sentence it rests on."));
+}
+function stanceBlock(st) {
+  // The evidence, most severe first, each with where it was read.
+  const box = h("div", { class: "evlist" });
+  box.append(h("div", { class: "evhead" }, stanceChip(st), h("span", { class: "selectable" }, st.why + (st.kept ? ". You kept it anyway." : "."))));
+  for (const e of st.evidence || []) {
+    if (!e.text && !e.label) continue;
+    box.append(h("div", { class: "evline" }, h("span", { class: "ea ea-" + e.stance + " sm" }, STANCE_WORD[e.stance]),
+      h("span", { class: "selectable" }, (e.label ? e.label + (e.text ? ": " : "") : "") + (e.text ? "“" + e.text + "”" : ""),
+        h("span", { class: "src" }, "  " + (SOURCE_WORD[e.source] || e.source || "")))));
+  }
+  return box;
+}
+
 /* ---------- applications ---------- */
 const STAGE_ORDER = { applied: 0, oa: 1, oa_done: 2, interview: 3, offer: 4 };
 const A_FILTERS = [
@@ -289,6 +324,8 @@ const A_FILTERS = [
   ["closed", "Withdrawn / closed", (a) => a.status === "withdrawn" || a.status === "closed"],
   ["check", "Check match", (a) => a.uncertain],
   ["visa", "Visa / citizenship", (a) => !!a.block],
+  ["red", "Not eligible", (a) => !!a.stance && a.stance.stance === "red"],
+  ["yellow", "No sponsorship", (a) => !!a.stance && a.stance.stance === "yellow"],
 ];
 S.aFilter = "all"; S.aOpen = null;
 
@@ -339,7 +376,7 @@ function renderApps() {
   const chips = $("aChips"); chips.replaceChildren();
   for (const [k, label, fn] of A_FILTERS) {
     const n = r.apps.filter(fn).length;
-    if ((k === "check" || k === "visa") && !n) continue;
+    if ((k === "check" || k === "visa" || k === "red" || k === "yellow") && !n) continue;
     chips.append(h("button", { class: S.aFilter === k ? "on" : "", onclick: () => { S.aFilter = k; renderApps(); } }, label, h("span", { class: "n" }, n)));
   }
   // list
@@ -352,6 +389,7 @@ function renderApps() {
     : sort === "stage" ? (a, b) => (STAGE_ORDER[b.stage] - STAGE_ORDER[a.stage]) || (a.status === "active" ? -1 : 1) - (b.status === "active" ? -1 : 1) || b.last.localeCompare(a.last)
     : (a, b) => b.last.localeCompare(a.last));
   const box = $("aList"); box.replaceChildren();
+  if (r.apps.some((a) => a.stance)) box.append(stanceLegend("Each application's color comes from its posting, its mail, and rejections at that company. Hover for the sentence."));
   if (!rows.length) { box.append(h("div", { class: "empty" }, r.apps.length ? "No applications match." : "No applications yet.")); return; }
   const shown = rows.slice(0, S.aLimit || 300);
   for (const a of shown) { box.append(appRow(a)); if (S.aOpen === a.id) box.append(appDetail(a)); }
@@ -378,6 +416,7 @@ function appRow(a) {
     a.uncertain ? h("span", { class: "flag", title: "An email here was matched by guess. Open to check it." }, "check") : null,
     a.block ? h("span", { class: "flag ban", title: "This company is on the do-not-apply list: " + a.block.why + ". Open to see why, or to lift it." }, "do not apply") : null,
     !a.confirmed ? h("span", { class: "flag", style: "color:var(--text2);background:var(--gray-soft)", title: "No confirmation email found; created from a later email" }, "no confirmation") : null,
+    stanceChip(a.stance),
     stagePill(a),
     h("div", { class: "when" }, h("div", {}, when1), when2 ? h("div", { class: "sub" }, when2) : null));
 }
@@ -426,7 +465,7 @@ function appDetail(a) {
     merge = sel;
   }
   return h("div", { class: "detail", onclick: (e) => e.stopPropagation(), onkeydown: (e) => { if (e.key === "Enter" && e.target.tagName === "INPUT") save(); if (e.key === "Escape") { S.aOpen = null; renderApps(); } } },
-    tl, why,
+    tl, why, a.stance && (a.stance.evidence || []).length ? stanceBlock(a.stance) : null,
     h("div", { class: "editgrid" },
       h("label", {}, "Company", co), h("label", {}, "Role", role), h("label", {}, "Stage", stage), h("label", {}, "Status", status),
       h("label", { class: "wide3" }, "Note", note), h("label", {}, "Visa rejection", visa)),
@@ -494,13 +533,6 @@ function jobFacts(j) {
 
 function shortPart(p) { return (p.points > 0 ? "+" : "") + p.points + " " + (p.label || p.text.replace(/\.$/, "")); }
 
-function verdictPill(v) {
-  if (!v || v.page_hash == null && v.eligible == null && !v.error) return null;     // never opened, or no key
-  if (v.eligible === true) return h("span", { class: "stage jst-ok", title: v.summary || "" }, "Eligible");
-  if (v.eligible === false) return h("span", { class: "stage jst-no", title: v.summary || "" }, "Not eligible");
-  return h("span", { class: "stage jst-unknown", title: v.error || v.summary || "" }, v.readable === false ? "Unreadable" : "Unclear");
-}
-
 function jobRow(r) {
   const j = S.jobs, d = r.detail || {}, live = r.status === "shown", open = S.jOpen === r.position;
   const parts = (d.parts || []).filter((p) => p.points);
@@ -520,7 +552,7 @@ function jobRow(r) {
     d.pay ? h("span", { class: "chip jpay" + (d.pay.source === "estimate" ? " est" : ""), title: d.pay.note }, d.pay.text) : null,
     r.resume ? h("span", { class: "chip", title: "Recommended resume" + (d.resume_why ? ": " + d.resume_why : "") }, r.resume) : null,
     d.backlog ? h("span", { class: "stage jst-backlog", title: "Posted before your cutoff; the backlog sweep let it in on its score" }, "Backlog") : null,
-    verdictPill(d.verdict), state,
+    stanceChip(r.stance), state,
     live && r.url ? h("button", { class: "btn primary", title: r.url, onclick: (e) => { e.stopPropagation(); call("open_url", r.url); } }, "Apply") : null);
 }
 
@@ -529,14 +561,23 @@ function jobDetail(r) {
   const score = h("div", { class: "jparts" });
   for (const p of d.parts || []) score.append(h("span", { class: "pts" }, (p.points > 0 ? "+" : "") + p.points), h("span", { class: "selectable" }, p.text));
   score.append(h("span", { class: "pts tot" }, d.score), h("span", { class: "tot" }, "Score"));
-  const kids = [h("div", { class: "jsect" }, "Why it ranked here"), score];
+  const kids = [];
+  if (r.stance) {
+    kids.push(h("div", { class: "jsect" }, "Eligibility"), stanceBlock(r.stance));
+    if (r.status === "shown" && r.stance.stance === "red")
+      kids.push(h("div", { class: "jletter-head" }, h("button", { class: "btn", onclick: async (e) => {
+        e.stopPropagation();
+        const k = await call("jobs_keep", r.position, !r.stance.kept);
+        if (k) { toast(k.kept ? "Kept: it stays in the batch, still red" : "It will be taken out at the next Prepare"); loadJobs(); refresh(true); }
+      } }, r.stance.kept ? "Let it go at the next Prepare" : "Keep it anyway"),
+        h("span", { class: "meta" }, r.stance.kept ? "You kept this one." : "Red rows leave the batch at the next Prepare.")));
+  }
+  kids.push(h("div", { class: "jsect" }, "Why it ranked here"), score);
   // Which number this is (the posting's or ours) and why is decided in jobs/pay.py; the note says it.
   if (d.pay) kids.push(h("div", { class: "jsect" }, "Expected pay"), h("div", { class: "selectable" }, d.pay.text + "  ·  " + d.pay.note));
   if (d.resume_why) kids.push(h("div", { class: "jsect" }, "Resume"), h("div", { class: "selectable" }, r.resume + ": " + d.resume_why + "."));
   const flags = (d.flags || []).filter((f) => f.text).map((f) => f.text);
   for (const x of r.same_company || []) flags.push(x.text);
-  // Read off the posting page by jobs/batch.py. A rejection from a company whose posting says this bans it.
-  if (d.workauth && d.workauth.kind) flags.push("The posting says: “" + d.workauth.text + "”");
   if (flags.length) { kids.push(h("div", { class: "jsect" }, "Check before applying")); for (const f of flags) kids.push(h("div", { class: "selectable" }, f)); }
   kids.push(h("div", { class: "jsect" }, "Posting check"));
   if (j.verifier === "none") kids.push(h("div", {}, "Not verified. Add " + j.key_name + " to .env to have this posting read for sponsorship, citizenship, class standing and graduation window."));
@@ -664,7 +705,17 @@ function renderJobs() {
   renderBans(j);
   const box = $("jList"); box.replaceChildren();
   if (!j.rows.length) { box.append(h("div", { class: "empty" }, "Nothing to show.")); return; }
-  for (const r of j.rows) { box.append(jobRow(r)); if (S.jOpen === r.position) box.append(jobDetail(r)); }
+  box.append(stanceLegend());
+  // Rows still to act on keep their order; red rows (not kept) are shown apart, below, because they leave
+  // the batch at the next Prepare and do not count.
+  const red = (r) => r.status === "shown" && r.stance && r.stance.blocked;
+  const add = (r) => { box.append(jobRow(r)); if (S.jOpen === r.position) box.append(jobDetail(r)); };
+  for (const r of j.rows) if (!red(r)) add(r);
+  const reds = j.rows.filter(red);
+  if (reds.length) {
+    box.append(h("div", { class: "sect" }, "Not eligible: taken out at the next Prepare (" + reds.length + ")"));
+    for (const r of reds) add(r);
+  }
 }
 
 // The do-not-apply list. Who is on it and why is decided in jobs/batch.py (bans). An entry worked out from a
@@ -675,10 +726,20 @@ function renderBans(j) {
   const names = new Set(list.map((b) => b.company.toLowerCase())).size;
   $("jBanSub").textContent = list.length ? plural(names, "company", "companies") : "";
   box.replaceChildren();
-  if (!list.length) { box.append(h("div", { class: "empty" }, "Nobody is on it. A company is added when it rejects you over a visa or citizenship.")); return; }
+  if (!list.length && !(j.marks || []).length) { box.append(h("div", { class: "empty" }, "Nobody is on it. A company is added when it rejects you over citizenship, a clearance or F-1 status.")); return; }
   const label = { seed: "Seed file", manual: "By hand", email: "Rejection", posting: "Rejection", marked: "Marked" };
   const tip = { seed: "From jobs-data/exclusions.seed.json. Edit the file to change it.", email: "The rejection email gives the reason.",
     posting: "Rejected with nothing in between, and the posting would not sponsor. An inference: lift it if it is wrong.", marked: "You answered Yes on the application." };
+  const marks = j.marks || [];
+  if (marks.length) {
+    box.append(h("div", { class: "sect" }, "Would not sponsor: still offered, shown yellow"));
+    for (const m of marks)
+      box.append(h("div", { class: "row jwhy" }, h("span", { class: "ea ea-yellow" }, "no sponsorship"),
+        h("div", { class: "main-col" }, h("div", { class: "title selectable" }, m.company + (m.role ? "  ·  " + m.role : "")),
+          h("div", { class: "meta selectable" }, m.why.charAt(0).toUpperCase() + m.why.slice(1) + "."),
+          m.text ? h("div", { class: "meta selectable jquote" }, "“" + m.text + "”") : null)));
+    if (list.length) box.append(h("div", { class: "sect" }, "Do not apply"));
+  }
   for (const b of list)
     box.append(h("div", { class: "row jwhy" }, h("span", { class: "st", title: tip[b.source] || "" }, label[b.source] || b.source),
       h("div", { class: "main-col" }, h("div", { class: "title selectable" }, b.company + (b.role ? "  ·  " + b.role : "")),
@@ -738,6 +799,7 @@ async function reportJobs() {
   if (r.already_tracked) bits.push(r.already_tracked + " already tracked from mail");
   if (r.daily) bits.push("today " + r.daily.count + (r.daily.target ? "/" + r.daily.target : ""));
   if (r.remaining.length) bits.push(r.remaining.length + " still open");
+  if ((r.passed_over || []).length) bits.push("not reported (red or closed): " + r.passed_over.join(", "));
   S.jReport = bits.join("  ·  ");
   toast(r.reported ? "Reported " + plural(r.reported, "application") : "Nothing new to report up to " + n);
   $("jThrough").value = ""; S.jOpen = null;

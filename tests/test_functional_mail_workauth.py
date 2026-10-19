@@ -31,6 +31,11 @@ POSTING_LINE = ("At this time, we're not considering applicants that need any ty
                 "(additional work authorization or permanent work authorization) now or in the future to work "
                 "in the United States.")
 
+# Read under the 2026-10-19 rules, the confirmation's pasted posting is red: the refusal and then the sentence
+# naming F1-OPT and F1-CPT among those refused, quoted together.
+PASTED = POSTING_LINE + " This includes, but IS NOT LIMITED TO: F1-OPT, F1-CPT, H-1B, TN, L-1, J-1, etc."
+CONFIRMATION_SAYS = {"kind": "f1", "text": PASTED}
+
 CONFIRMATION = (
     "Hi Ada,\n\nThank you for applying to Initech. With your application complete for the following job, "
     "here is what you can expect as next steps.\n\nSoftware Engineer Internship (2026-52513)\n\n"
@@ -139,7 +144,7 @@ class ReadingOneMessage(unittest.TestCase):
 
     def test_other_job_mail_is_read_for_the_posting_it_pastes(self):
         found = mail.read_work_auth("applied", "Thank you for applying at Initech", CONFIRMATION)
-        self.assertEqual(found, {"kind": "sponsorship", "text": POSTING_LINE})
+        self.assertEqual(found, CONFIRMATION_SAYS)
         self.assertIsNone(mail.read_work_auth("oa", "Hooli coding assessment invitation", ASSESSMENT))
 
     def test_only_a_rejection_is_read_the_lenient_way(self):
@@ -168,7 +173,7 @@ class TheItemTheScanMakes(unittest.TestCase):
 
     def test_a_confirmation_that_pastes_the_posting_keeps_its_sponsorship_line(self):
         it = self.item(1, "applied")
-        self.assertEqual((it["work_auth"], it["work_auth_kind"]), (POSTING_LINE, "sponsorship"))
+        self.assertEqual((it["work_auth"], it["work_auth_kind"]), (PASTED, "f1"))
         self.assertEqual(it["detail"], "")                  # not a reason given: nothing to announce yet
 
     def test_mail_that_is_not_about_an_application_is_not_read_for_it(self):
@@ -199,8 +204,7 @@ class CatchingUp(unittest.TestCase):
     def test_an_older_one_is_found_by_one_search_from_the_day_before_the_oldest(self):
         wanted = {self.key[b"1"]: ("applied", "2026-09-10"), self.key[b"2"]: ("rejection", "2026-09-11")}
         out = mail.reread_work_auth(self.M, ME, [], wanted, 30)
-        self.assertEqual(out, {self.key[b"1"]: {"kind": "sponsorship", "text": POSTING_LINE},
-                               self.key[b"2"]: None})
+        self.assertEqual(out, {self.key[b"1"]: CONFIRMATION_SAYS, self.key[b"2"]: None})
         self.assertEqual(len(self.M.searches), 1)
         self.assertIn("after:2026/09/09", self.M.searches[0])
         self.assertEqual(sorted(self.M.body_fetches), [b"1", b"2"])     # and only the wanted bodies are read
@@ -280,7 +284,7 @@ class ALongMessageIsReadFurther(unittest.TestCase):
         self.assertEqual(sorted(self.M.windows), [(b"1", mail.LONG_WINDOW), (b"3", mail.LONG_WINDOW)])
         self.assertEqual(out["a"]["kind"], "sponsorship")
         self.assertEqual((out["b"], out["c"]), (None, None))
-        self.assertEqual(out["d"], {"kind": "sponsorship", "text": POSTING_LINE})
+        self.assertEqual(out["d"], CONFIRMATION_SAYS)
 
     def test_a_longer_read_that_fails_leaves_the_message_unanswered(self):
         got = self.parts(b"1", b"4")
@@ -302,7 +306,7 @@ class ALongMessageIsReadFurther(unittest.TestCase):
         self.assertNotIn("work_auth", items[self.key[b"1"]])
         self.assertNotIn("work_auth", tracker.event_from_item(items[self.key[b"1"]]))
         self.assertEqual(items[self.key[b"2"]]["work_auth"], "")                  # the rejection was read in full
-        self.assertEqual(items[self.key[b"4"]]["work_auth"], POSTING_LINE)
+        self.assertEqual(items[self.key[b"4"]]["work_auth"], PASTED)
 
     def test_catching_up_reads_an_old_long_confirmation_further_too(self):
         wanted = {self.key[b"1"]: ("applied", "2026-09-10"), self.key[b"2"]: ("rejection", "2026-09-11")}
@@ -347,8 +351,7 @@ class AScanOfTheAccount(unittest.TestCase):
         items = mail.scan_account(ME, "pw", self.cfg, 30, said.append, known=known, read={},
                                   reread=again, reread_out=out)
         self.assertEqual([(i["kind"], i["work_auth_kind"]) for i in items], [("rejection", "sponsorship")])
-        self.assertEqual(out, {self.key[b"1"]: {"kind": "sponsorship", "text": POSTING_LINE},
-                               self.key[b"2"]: None, self.key[b"4"]: None})
+        self.assertEqual(out, {self.key[b"1"]: CONFIRMATION_SAYS, self.key[b"2"]: None, self.key[b"4"]: None})
         self.assertTrue(any("reading 3 earlier job messages again" in t for t in said))
 
     def test_a_reread_that_fails_does_not_cost_the_scan(self):
@@ -381,13 +384,13 @@ class AScanOfTheAccount(unittest.TestCase):
         tr = tracker.load(self.home)
         apps = {tracker.app_company(a): a for a in tr["apps"]}
         initech = {e["kind"]: e for e in apps["Initech"]["events"]}
-        self.assertEqual(initech["applied"]["work_auth"], POSTING_LINE)
+        self.assertEqual(initech["applied"]["work_auth"], PASTED)
         self.assertEqual(initech["rejection"]["work_auth"], "")
         self.assertEqual(tracker.work_auth_block(apps["Initech"]),
-                         {"source": "posting", "kind": "sponsorship", "text": POSTING_LINE, "date": "2026-09-11"})
+                         {"source": "posting", "kind": "f1", "text": PASTED, "date": "2026-09-11", "stance": "red"})
         # The new rejection was read as it came in, and gives its own reason.
         globex = tracker.work_auth_block(apps["Globex"])
-        self.assertEqual((globex["source"], globex["kind"]), ("email", "sponsorship"))
+        self.assertEqual((globex["source"], globex["kind"], globex["stance"]), ("email", "sponsorship", "yellow"))
         self.assertEqual(tracker.work_auth_unread(tr, ME), {})
 
     def test_the_second_scan_rereads_nothing(self):

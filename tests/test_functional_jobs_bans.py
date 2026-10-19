@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-"""The do-not-apply list, through jobs/batch.py's public functions against a throwaway data folder.
+"""The do-not-apply list and the yellow marks, through jobs/batch.py's public functions against a throwaway
+data folder.
 
-A company that turns him down over a visa or citizenship is not offered again. Rejections do not say why,
-so the list is worked out: the email gives the reason, or he was rejected with nothing in between and the
-posting he applied to would not sponsor. These tests walk that through the way it happens (a batch, a
-report, a rejection arriving in the tracker, the next batch) and pin that the list is never stored, so
-lifting an entry on the application is all it takes to bring a company back.
+A company that turns him down over citizenship, a clearance or F-1 status is not offered again (red). One
+that turns him down over sponsorship alone is marked yellow and still offered: CPT is still possible
+(owner decision, 2026-10-19). Rejections do not say why, so the list is worked out: the email gives the
+reason, or he was rejected with nothing in between and the posting he applied to says so. These tests walk
+that through the way it happens (a batch, a report, a rejection arriving in the tracker, the next batch)
+and pin that the list is never stored, so lifting an entry on the application is all it takes to bring a
+company back.
 
 No network, no key, no mail account: pages come from a fake fetch and a "rejection email" is an event
 handed to the tracker, which is what the mail scan does with a real one.
@@ -29,25 +32,30 @@ from tests._jobs import NEW, JobsHomeTest, posting          # noqa: E402
 BODY = ("About the role. You will work with engineers on real systems and ship code that matters to the "
         "business. ") * 5
 NO_SPONSOR = "Visa sponsorship is not available for this position."
-PAGES = {
-    "https://example.test/acme-swe": BODY + "\n" + NO_SPONSOR + "\nPay: $40 per hour.",
-    "https://example.test/globex": BODY + "\nAll applicants must be authorized to work in the United States.",
-}
+CITIZENS = "This position requires U.S. citizenship."
+AUTHORIZED = "All applicants must be authorized to work in the United States."
+GLOBEX = BODY + "\n" + AUTHORIZED
 LATER = posting("acme-data", "Acme Widgets", "Data Engineer Intern", "Denver, CO", NEW)   # posted after the rejection
-
-
-def fake_fetch(url):
-    if url not in PAGES:
-        return {"url": url, "text": "", "readable": False, "error": "HTTPError: HTTP Error 403"}
-    return {"url": url, "text": PAGES[url], "readable": True, "error": None}
 
 
 class BansHome(JobsHomeTest):
     """JobsHomeTest, with the tracker and the daily counter in the same throwaway folder, so a report from
-    the Jobs tab and a rejection from the mail meet in one applications.json."""
+    the Jobs tab and a rejection from the mail meet in one applications.json. ACME_SAYS is what Acme's
+    posting says about work authorization: red here, so a bare rejection bans."""
 
     FEED = [posting("acme-swe", "Acme Widgets", "Software Engineer Intern", "Denver, CO", NEW),
             posting("globex", "Globex", "Software Engineer Intern", "SF", NEW)]
+    ACME_SAYS = CITIZENS
+
+    def pages(self):
+        return {"https://example.test/acme-swe": BODY + "\n" + self.ACME_SAYS + "\nPay: $40 per hour.",
+                "https://example.test/globex": GLOBEX}
+
+    def fake_fetch(self, url):
+        pages = self.pages()
+        if url not in pages:
+            return {"url": url, "text": "", "readable": False, "error": "HTTPError: HTTP Error 403"}
+        return {"url": url, "text": pages[url], "readable": True, "error": None}
 
     def setUp(self):
         super().setUp()
@@ -60,12 +68,14 @@ class BansHome(JobsHomeTest):
     # ---- the steps of the story ----
 
     def apply_to_everything(self, conn, read=True):
-        """A batch, its postings read, every row reported as applied. -> {company: application id}"""
+        """A batch, every row reported as applied, and then (read=True) the postings read, the way a
+        posting he applied to before anybody read it is read at the next Prepare. Reading first would
+        take a red row out of the batch before he could report it. -> {company: application id}"""
         self.prepare(conn)
-        if read:
-            batch.read_postings(conn, fetch=fake_fetch)
         n = len(batch.open_batch(conn)["rows"])
         batch.report_through(conn, n)
+        if read:
+            batch.read_applied(conn, fetch=self.fake_fetch)
         return {r["company"]: r["app_id"] for r in state.applied_rows(conn)}
 
     def mail(self, kind, company, date, role="Software Engineer Intern", **more):
@@ -92,15 +102,23 @@ class BansHome(JobsHomeTest):
         return [b["company"] for b in batch.bans(conn)]
 
 
-class RejectedByAFirmThatWouldNotSponsor(BansHome):
+class RejectedByAFirmThatWantsCitizens(BansHome):
+    """Acme's posting wants a citizen: red. A bare rejection from Acme bans it, on the posting's words."""
+
+    WHY = "rejected 2026-10-05 with no assessment or interview, and the posting says: citizens or permanent residents only"
 
     def test_the_posting_line_is_kept_on_the_row_when_the_postings_are_read(self):
         conn = self.conn()
         self.prepare(conn)
-        batch.read_postings(conn, fetch=fake_fetch)
-        rows = {r["company"]: r["detail"]["workauth"] for r in batch.open_batch(conn)["rows"]}
-        self.assertEqual(rows["Acme Widgets"], {"kind": "sponsorship", "text": NO_SPONSOR, "read": "page"})
-        self.assertEqual(rows["Globex"], {"kind": None, "text": "", "read": "page"})    # authorized-to-work is fine
+        batch.read_postings(conn, fetch=self.fake_fetch)
+        rows = {r["company"]: r for r in batch.open_batch(conn)["rows"]}
+        acme = rows["Acme Widgets"]["detail"]["workauth"]
+        self.assertEqual((acme["stance"], acme["kind"], acme["text"], acme["read"]), ("red", "citizenship", CITIZENS, "page"))
+        globex = rows["Globex"]["detail"]["workauth"]           # authorized-to-work is gray, kept as evidence
+        self.assertEqual((globex["stance"], globex["kind"], globex["text"]), ("gray", "authorized", AUTHORIZED))
+        self.assertEqual((rows["Acme Widgets"]["stance"]["stance"], rows["Acme Widgets"]["stance"]["blocked"]),
+                         ("red", True))
+        self.assertEqual(rows["Globex"]["stance"]["stance"], "gray")
 
     def test_applying_does_not_ban_anybody(self):
         conn = self.conn()
@@ -112,15 +130,15 @@ class RejectedByAFirmThatWouldNotSponsor(BansHome):
         ids = self.apply_to_everything(conn)
         self.mail("rejection", "Acme Widgets", "2026-10-05")
         self.assertEqual(batch.bans(conn), [{
-            "company": "Acme Widgets", "source": "posting", "text": NO_SPONSOR, "date": "2026-10-05",
-            "app_id": ids["Acme Widgets"], "role": "Software Engineer Intern",
-            "why": "rejected 2026-10-05 with no assessment or interview, and the posting says: no visa sponsorship"}])
+            "company": "Acme Widgets", "source": "posting", "text": CITIZENS, "date": "2026-10-05",
+            "app_id": ids["Acme Widgets"], "role": "Software Engineer Intern", "why": self.WHY}])
 
     def test_a_bare_rejection_from_a_firm_whose_posting_closed_nothing_does_not(self):
         conn = self.conn()
         self.apply_to_everything(conn)
         self.mail("rejection", "Globex", "2026-10-05")
         self.assertEqual(batch.bans(conn), [])
+        self.assertEqual(batch.yellow_marks(conn), [])
 
     def test_a_rejection_after_an_assessment_does_not(self):
         conn = self.conn()
@@ -139,7 +157,7 @@ class RejectedByAFirmThatWouldNotSponsor(BansHome):
         dropped = {d["company"]: d for d in out["dropped"]}
         self.assertEqual(dropped["Acme Widgets"]["code"], "banned")
         self.assertIn("do-not-apply list", dropped["Acme Widgets"]["text"])
-        self.assertIn("the posting says: no visa sponsorship", dropped["Acme Widgets"]["text"])
+        self.assertIn("the posting says: citizens or permanent residents only", dropped["Acme Widgets"]["text"])
 
     def test_the_search_box_gives_the_same_reason(self):
         conn = self.conn()
@@ -164,38 +182,112 @@ class RejectedByAFirmThatWouldNotSponsor(BansHome):
         self.assertEqual([b["company"] for b in batch.status()["bans"]], ["Acme Widgets"])
 
 
-class TheVerifiersReading(BansHome):
-    """A row he had verified carries the verifier's quoted evidence. That counts as the posting's words
-    only for a check the verifier failed, and only when the quote itself closes the role."""
+class RejectedByAFirmThatWouldNotSponsor(BansHome):
+    """Acme's posting will not sponsor: yellow. A bare rejection marks Acme yellow; it is not banned and its
+    next posting is still offered, with the yellow chip and the rejection as evidence."""
 
-    def verdict(self, conn, company, ok, evidence):
-        b = batch.open_batch(conn)
-        r = next(r for r in b["rows"] if r["company"] == company)
-        state.set_row_detail(conn, b["batch_id"], r["position"], "verdict", {
-            "eligible": False, "readable": True, "summary": "Read.", "pay": None, "page_hash": "h",
-            "checks": {"sponsorship": {"ok": ok, "evidence": evidence}}})
+    ACME_SAYS = NO_SPONSOR
 
-    def run_case(self, ok, evidence):
+    def test_the_row_is_yellow_and_stays_in_the_batch(self):
         conn = self.conn()
         self.prepare(conn)
-        self.verdict(conn, "Globex", ok, evidence)
-        batch.report_through(conn, 2)
-        self.mail("rejection", "Globex", "2026-10-05")
-        return batch.bans(conn)
+        batch.read_postings(conn, fetch=self.fake_fetch)
+        acme = next(r for r in batch.open_batch(conn)["rows"] if r["company"] == "Acme Widgets")
+        self.assertEqual((acme["stance"]["stance"], acme["stance"]["blocked"], acme["stance"]["text"]),
+                         ("yellow", False, NO_SPONSOR))
+        self.assertIn(acme["position"], batch.open_batch(conn)["unreported"])
 
-    def test_a_failed_check_whose_quote_closes_the_role_counts(self):
-        got = self.run_case(False, "'We are unable to sponsor or take over sponsorship of an employment Visa "
-                                   "at this time.' F-1 holders need CPT sponsorship.")
-        self.assertEqual([(b["company"], b["source"]) for b in got], [("Globex", "posting")])
-        self.assertEqual(got[0]["text"],            # the posting's words, without the verifier's remark
-                         "We are unable to sponsor or take over sponsorship of an employment Visa at this time.")
+    def test_a_bare_rejection_marks_the_company_yellow_and_bans_nobody(self):
+        conn = self.conn()
+        ids = self.apply_to_everything(conn)
+        self.mail("rejection", "Acme Widgets", "2026-10-05")
+        self.assertEqual(batch.bans(conn), [])
+        self.assertEqual(batch.closed_by_rejection(), [])
+        marks = batch.yellow_marks(conn)
+        self.assertEqual([(m["company"], m["app_id"], m["text"]) for m in marks],
+                         [("Acme Widgets", ids["Acme Widgets"], NO_SPONSOR)])
+        self.assertEqual(batch.work_auth_blocks()[ids["Acme Widgets"]]["stance"], "yellow")
+
+    def test_the_next_posting_there_is_offered_with_a_yellow_chip(self):
+        conn = self.conn()
+        self.apply_to_everything(conn)
+        self.mail("rejection", "Acme Widgets", "2026-10-05")
+        self.more_postings(LATER)
+        out = self.prepare(conn)
+        self.assertEqual(self.companies(out), ["Acme Widgets"])
+        row = next(r for r in out["rows"] if r["status"] == "shown")
+        self.assertEqual(row["stance"]["stance"], "yellow")
+        self.assertEqual([e["source"] for e in row["stance"]["evidence"]], ["rejection"])
+
+
+class ARedRowLeavesTheBatch(BansHome):
+    """A row whose posting turns out red is taken out at the next Prepare, unless he keeps it."""
+
+    def test_a_red_row_does_not_count_is_passed_over_by_a_report_and_goes_at_the_next_prepare(self):
+        conn = self.conn()
+        self.prepare(conn)
+        batch.read_postings(conn, fetch=self.fake_fetch)
+        b = batch.open_batch(conn)
+        acme = next(r for r in b["rows"] if r["company"] == "Acme Widgets")
+        self.assertNotIn(acme["position"], b["unreported"])
+        got = batch.report_through(conn, 2)
+        self.assertEqual((got["reported"], got["passed_over"]), (1, [acme["position"]]))
+        self.more_postings(posting("hooli", "Hooli", "Software Engineer Intern", "SF", NEW))
+        out = self.prepare(conn)
+        self.assertEqual(self.companies(out), ["Hooli"])
+        answers = batch.why_dropped(conn, "Acme")
+        self.assertIn("taken out as not eligible", answers[0]["text"])
+        self.assertIn(CITIZENS, answers[0]["text"])
+
+    def test_one_he_keeps_stays_red_and_counts(self):
+        conn = self.conn()
+        self.prepare(conn)
+        batch.read_postings(conn, fetch=self.fake_fetch)
+        acme = next(r for r in batch.open_batch(conn)["rows"] if r["company"] == "Acme Widgets")
+        st = batch.keep_row(conn, acme["position"])
+        self.assertEqual((st["stance"], st["blocked"], st["kept"]), ("red", False, True))
+        self.assertIn(acme["position"], batch.open_batch(conn)["unreported"])
+        self.assertEqual(batch.report_through(conn, 2)["reported"], 2)
+
+
+class TheVerifiersReading(BansHome):
+    """A row he had verified carries the verifier's quoted evidence. In a verdict from before the stances,
+    a failed check counts only when the quote itself says so; red bans, yellow marks."""
+
+    def verdict(self, conn, company, check, ok, evidence):
+        r = next(r for r in state.applied_rows(conn) if r["company"] == company)
+        state.set_row_detail(conn, r["batch_id"], r["position"], "verdict", {
+            "eligible": False, "readable": True, "summary": "Read.", "pay": None, "page_hash": "h",
+            "checks": {check: {"ok": ok, "evidence": evidence}}})
+
+    def run_case(self, check, ok, evidence):
+        conn = self.conn()
+        self.prepare(conn)
+        batch.report_through(conn, 2)
+        self.verdict(conn, "Globex", check, ok, evidence)
+        self.mail("rejection", "Globex", "2026-10-05")
+        return batch.bans(conn), batch.yellow_marks(conn)
+
+    def test_a_failed_citizenship_check_whose_quote_says_so_bans(self):
+        bans, marks = self.run_case("citizenship", False, "'This position requires U.S. citizenship.' F-1 "
+                                                          "holders are ruled out.")
+        self.assertEqual([(b["company"], b["source"], b["text"]) for b in bans],
+                         [("Globex", "posting", "This position requires U.S. citizenship.")])
+        self.assertEqual(marks, [])
+
+    def test_a_failed_sponsorship_check_whose_quote_says_so_marks_yellow(self):
+        bans, marks = self.run_case("sponsorship", False, "'We are unable to sponsor or take over sponsorship of "
+                                                          "an employment Visa at this time.' F-1 holders need CPT.")
+        self.assertEqual(bans, [])
+        self.assertEqual([m["text"] for m in marks],      # the posting's words, without the verifier's remark
+                         ["We are unable to sponsor or take over sponsorship of an employment Visa at this time."])
 
     def test_a_failed_check_over_being_authorized_to_work_does_not(self):
         # The verifier is stricter than the facts: CPT is authorization to work.
-        self.assertEqual(self.run_case(False, "All applicants must be authorized to work in the United States"), [])
+        self.assertEqual(self.run_case("sponsorship", False, AUTHORIZED), ([], []))
 
     def test_a_check_that_was_not_failed_is_not_evidence_whatever_it_quotes(self):
-        self.assertEqual(self.run_case(None, "Visa sponsorship is not available for this position."), [])
+        self.assertEqual(self.run_case("citizenship", None, CITIZENS), ([], []))
 
 
 class WhatTheMailItselfSays(BansHome):
@@ -203,29 +295,39 @@ class WhatTheMailItselfSays(BansHome):
 
     FEED = []
 
-    def test_a_rejection_that_gives_the_reason_bans_with_no_jobs_database_at_all(self):
+    def test_a_rejection_that_gives_a_red_reason_bans_with_no_jobs_database_at_all(self):
         self.mail("applied", "Initech", "2026-09-10")
         app_id = self.mail("rejection", "Initech", "2026-09-11",
-                           work_auth="We are unable to sponsor work visas for this role.",
-                           work_auth_kind="sponsorship")
+                           work_auth="This position requires U.S. citizenship, so we cannot proceed.",
+                           work_auth_kind="citizenship")
         self.assertFalse(os.path.exists(batch.DB_PATH))
         self.assertEqual(batch.bans(None), [{
             "company": "Initech", "source": "email", "date": "2026-09-11", "app_id": app_id,
-            "role": "Software Engineer Intern", "text": "We are unable to sponsor work visas for this role.",
-            "why": "the rejection of 2026-09-11 gives the reason (no visa sponsorship)"}])
+            "role": "Software Engineer Intern", "text": "This position requires U.S. citizenship, so we cannot proceed.",
+            "why": "the rejection of 2026-09-11 gives the reason (citizens or permanent residents only)"}])
         self.assertEqual([b["company"] for b in batch.status()["bans"]], ["Initech"])
         self.assertEqual(batch.closed_by_rejection(), ["Initech"])
         self.assertEqual(list(batch.work_auth_blocks()), [app_id])
         self.assertFalse(os.path.exists(batch.DB_PATH))            # asking never creates the database
 
+    def test_a_rejection_over_sponsorship_alone_marks_yellow(self):
+        self.mail("applied", "Initech", "2026-09-10")
+        self.mail("rejection", "Initech", "2026-09-11", work_auth="We are unable to sponsor work visas for this role.",
+                  work_auth_kind="sponsorship")
+        self.assertEqual(batch.bans(None), [])
+        self.assertEqual([m["company"] for m in batch.yellow_marks(None)], ["Initech"])
+        self.assertFalse(os.path.exists(batch.DB_PATH))
+
     def test_a_confirmation_that_pastes_the_posting_is_held_against_a_bare_rejection(self):
         quoted = ("At this time, we're not considering applicants that need any type of immigration "
-                  "sponsorship now or in the future to work in the United States.")
+                  "sponsorship now or in the future to work in the United States. This includes, but is not "
+                  "limited to, F1-OPT, F1-CPT, H-1B, TN, L-1, J-1, etc.")
         self.mail("applied", "Initech", "2026-09-10", work_auth=quoted, work_auth_kind="sponsorship")
         self.assertEqual(batch.bans(None), [])                     # not until they say no
         self.mail("rejection", "Initech", "2026-09-11")
         got = batch.bans(None)
         self.assertEqual([(b["company"], b["source"], b["text"]) for b in got], [("Initech", "posting", quoted)])
+        self.assertIn("excludes F-1/CPT/OPT students", got[0]["why"])
 
     def test_one_rejection_closes_the_company_once_however_many_roles_he_applied_to(self):
         self.mail("applied", "Initech", "2026-09-10", role="Software Engineer Intern")
@@ -305,12 +407,12 @@ class AppliedBeforeThePostingWasRead(BansHome):
 
         def fetch(url):
             calls.append(url)
-            return fake_fetch(url)
+            return self.fake_fetch(url)
 
         self.assertEqual(batch.read_applied(conn, fetch=fetch), {"rows": 2, "fetched": 2, "unreadable": 0})
-        self.assertEqual(sorted(calls), sorted(PAGES))
+        self.assertEqual(sorted(calls), sorted(self.pages()))
         self.assertEqual([(b["company"], b["source"], b["text"], b["app_id"]) for b in batch.bans(conn)],
-                         [("Acme Widgets", "posting", NO_SPONSOR, ids["Acme Widgets"])])
+                         [("Acme Widgets", "posting", CITIZENS, ids["Acme Widgets"])])
 
     def test_each_is_asked_once_whatever_came_back(self):
         conn, calls = self.conn(), []
@@ -333,7 +435,7 @@ class AppliedBeforeThePostingWasRead(BansHome):
         def fetch(url):
             if url.endswith("globex"):
                 raise OSError("connection reset")
-            return fake_fetch(url)
+            return self.fake_fetch(url)
 
         self.assertEqual(batch.read_applied(conn, fetch=fetch), {"rows": 2, "fetched": 2, "unreadable": 1})
         read = {r["company"]: r["detail"]["workauth"]["read"] for r in state.applied_rows(conn)}
@@ -342,10 +444,12 @@ class AppliedBeforeThePostingWasRead(BansHome):
     def test_a_row_already_read_or_verified_is_left_alone(self):
         conn, calls = self.conn(), []
         self.prepare(conn)
-        batch.read_postings(conn, fetch=lambda url: fake_fetch(url) if url.endswith("acme-swe") else
+        batch.read_postings(conn, fetch=lambda url: self.fake_fetch(url) if url.endswith("acme-swe") else
                             {"url": url, "text": "", "readable": False, "error": "HTTPError: HTTP Error 403"})
         globex = next(r for r in batch.open_batch(conn)["rows"] if r["company"] == "Globex")
         self.assertEqual(globex["detail"]["workauth"]["read"], "unreadable")     # tried while it was open
+        acme = next(r for r in batch.open_batch(conn)["rows"] if r["company"] == "Acme Widgets")
+        batch.keep_row(conn, acme["position"])                  # red, so it is reported only if kept
         batch.report_through(conn, 2)
         self.assertEqual(batch.read_applied(conn, fetch=calls.append)["rows"], 0)
 
@@ -374,7 +478,6 @@ class TheSeedIsOnTheListToo(BansHome):
         with open(batch.SEED_PATH, "w", encoding="utf-8") as f:
             json.dump({"taken": "2026-10-01", "exclusions": [
                 {"company": "Vandelay", "kind": "banned", "note": "sponsorship policy"},
-                {"company": "Kramerica", "kind": "capped"},
                 {"company": "Pendant", "title": "Software Engineer Intern", "kind": "ineligible"}]}, f)
         conn = self.conn()
         self.apply_to_everything(conn)

@@ -48,8 +48,8 @@ Rules this module exists to keep:
   or returned. With no key the batch still works and says it is unverified.
 
 Public: connect, bootstrap, status, unreported_count, prepare, set_sweep, read_postings (read_pay is
-its older name), read_applied, open_batch, report_through, skip, close_batch, verify_row, skills_row,
-bans, work_auth_blocks, closed_by_rejection, why_dropped
+its older name), read_applied, open_batch, report_through, skip, close_batch, keep_row, verify_row,
+skills_row, row_stance, app_stances, bans, yellow_marks, work_auth_blocks, closed_by_rejection, why_dropped
 """
 
 import concurrent.futures
@@ -81,6 +81,10 @@ __all__ = [
     "report_through",
     "skip",
     "close_batch",
+    "keep_row",
+    "row_stance",
+    "app_stances",
+    "yellow_marks",
     "verify_row",
     "skills_row",
     "bans",
@@ -250,29 +254,99 @@ def _seed_age(conn, now):
 
 
 # ----------------------------------------------------------------------------
-# the do-not-apply list
+# eligibility colors (one stance per row and per application) and the do-not-apply list
 # ----------------------------------------------------------------------------
+#
+# Owner decision, 2026-10-19: every posting row and every application gets one of four stances, shown as a
+# colored chip with the quoted evidence. green sponsors, yellow will not sponsor (CPT still possible), red
+# not eligible, gray unclear. workauth.py reads the words; this section gathers what has been read about a
+# row or an application from everywhere it is known, and lets the most severe finding decide. Only red
+# keeps anything out: a red row is taken out of the batch at the next Prepare (and can be kept by hand),
+# and only a red rejection puts a company on the do-not-apply list. A rejection over sponsorship alone
+# marks the company yellow instead.
 
-def _row_stance(detail):
-    """What the posting behind a row says about work authorization -> {"kind", "text"} or None.
+# The verifier's hard gates and the words the window uses for them.
+_GATES = (("term", "term or season"), ("degree", "degree level"), ("graduation", "graduation window"),
+          ("class_standing", "class standing"), ("location", "location"))
 
-    Two readers may have been over the posting. read_postings() looks for the sentence by pattern and
-    keeps it under "workauth". A verifier, when he had the row verified, quotes its evidence for the
-    sponsorship, citizenship and clearance checks; that quote counts only for a check it failed, and only
-    when the quoted words themselves say so, because the verifier fails "must be authorized to work in
-    the US" too and CPT is that authorization."""
-    detail = detail or {}
-    w = detail.get("workauth") or {}
-    if w.get("kind") and w.get("text"):
-        return {"kind": w["kind"], "text": w["text"]}
-    checks = (detail.get("verdict") or {}).get("checks") or {}
+
+def _finding(stance, kind, text, source, label=None):
+    return {"stance": stance, "kind": kind or "", "text": text or "", "source": source,
+            "label": label or workauth.KIND_LABEL.get(kind or "", "")}
+
+
+def _page_findings(detail):
+    """What the posting page said when read_postings read it by pattern. A record from before the stances
+    kept one sentence and its old kind; that sentence is read again under the new rules."""
+    w = (detail or {}).get("workauth") or {}
+    if "stance" in w:
+        return [_finding(e["stance"], e["kind"], e["text"], "posting") for e in w.get("evidence") or []]
+    if w.get("text"):
+        return [_finding(e["stance"], e["kind"], e["text"], "posting")
+                for e in workauth.stance(w["text"])["evidence"]]
+    return []
+
+
+def _verdict_findings(detail):
+    """What a verifier said, when he had the row verified: a failed hard gate is red in its own right; its
+    work-authorization stance counts as far as verify.py let it (its own quote has to bear it out). An old
+    verdict has no stance; a failed check of it counts only when the quoted words themselves say so,
+    because the old verifier failed "must be authorized to work in the US" too, and CPT is that
+    authorization."""
+    v = (detail or {}).get("verdict") or {}
+    checks = v.get("checks") or {}
+    out = []
+    for name, words in _GATES:
+        c = checks.get(name) or {}
+        if c.get("ok") is False:
+            out.append(_finding("red", "gate", c.get("evidence") or "", "verifier", "not eligible: " + words))
+    st = v.get("stance")
+    if isinstance(st, dict):
+        if st.get("stance") in ("red", "yellow", "green") and st.get("evidence"):
+            kind = workauth.stance(st["evidence"])["kind"] or ""
+            out.append(_finding(st["stance"], kind, st["evidence"], "verifier"))
+        return out
     for name in ("sponsorship", "citizenship", "clearance"):
         c = checks.get(name) or {}
         if c.get("ok") is False:
             found = workauth.restriction(c.get("evidence") or "")
             if found:
-                return found
+                out.append(_finding(workauth.stance_of(found["kind"]), found["kind"], found["text"], "verifier"))
+    return out
+
+
+def _row_stance(detail):
+    """The posting behind a row, as far as work authorization goes -> {"kind", "text"} for a red or yellow
+    finding, or None. What tracker.work_auth_block holds against a later rejection."""
+    for f in sorted(_page_findings(detail) + _verdict_findings(detail),
+                    key=lambda f: workauth.STANCES.index(f["stance"])):
+        if f["stance"] in ("red", "yellow") and f["kind"] != "gate" and f["text"]:
+            return {"kind": f["kind"], "text": f["text"]}
     return None
+
+
+def _decide(findings, read=None, kept=None):
+    """Findings -> the stance a chip shows: {"stance", "label", "why", "text", "evidence", "blocked",
+    "kept", "read"}. The most severe finding decides; the rest stay as evidence, most severe first."""
+    order = sorted(findings, key=lambda f: workauth.STANCES.index(f["stance"]))
+    seen, evidence = set(), []
+    for f in order:
+        key = (f["stance"], f["text"], f["label"])
+        if key not in seen:
+            seen.add(key)
+            evidence.append(f)
+    top = evidence[0] if evidence else None
+    st = top["stance"] if top else "gray"
+    if top:
+        why = top["label"] or workauth.STANCE_LABEL[st]
+    elif read == "unreadable":
+        why = "the posting could not be read"
+    elif read == "page":
+        why = "the posting says nothing about sponsorship or citizenship"
+    else:
+        why = "not read yet"
+    return {"stance": st, "label": workauth.STANCE_LABEL[st], "why": why, "text": top["text"] if top else "",
+            "evidence": evidence[:5], "blocked": st == "red" and not kept, "kept": bool(kept), "read": read}
 
 
 def _posting_for(a, restricted):
@@ -295,10 +369,10 @@ def _posting_for(a, restricted):
     return same[0][1] if same else None
 
 
-def _blocks(conn):
-    """[(application, block)]: every application whose company a visa or citizenship rejection closed.
-    `block` is tracker.work_auth_block's answer. conn None means there is no jobs database yet, so no
-    row is known and only what the mail itself says can count."""
+def _all_blocks(conn):
+    """[(application, block)]: every application whose rejection was over work authorization, red or
+    yellow. `block` is tracker.work_auth_block's answer, with its "stance". conn None means there is no
+    jobs database yet, so no row is known and only what the mail itself says can count."""
     rows = state.applied_rows(conn) if conn is not None else []
     restricted = [(r, st) for r, st in ((r, _row_stance(r["detail"])) for r in rows) if st]
     out = []
@@ -312,6 +386,11 @@ def _blocks(conn):
     return out
 
 
+def _blocks(conn):
+    """The red ones: the applications that put their company on the do-not-apply list."""
+    return [(a, b) for a, b in _all_blocks(conn) if b["stance"] == "red"]
+
+
 def _why(block):
     """A block in words: what the list shows, and the reason the search box gives for a hidden posting."""
     label = workauth.KIND_LABEL.get(block["kind"], "")
@@ -323,8 +402,34 @@ def _why(block):
             % (block["date"], label or "it is closed to candidates who need work authorization"))
 
 
+def _marks(conn):
+    """[{"company", "stance", "why", "text", "date", "app_id", "role"}]: what rejections say about whole
+    companies. Red ones are bans; a yellow one says the company would not sponsor, so its postings carry a
+    yellow chip until a posting of theirs says otherwise."""
+    return [{"company": tracker.app_company(a), "stance": b["stance"], "why": _why(b), "text": b["text"],
+             "date": b["date"], "app_id": a["id"], "role": tracker.app_role(a)} for a, b in _all_blocks(conn)]
+
+
+def _mark_findings(company, marks):
+    out = []
+    for m in marks:
+        if tracker.same_company(m["company"], company):
+            label = ("on the do-not-apply list: " if m["stance"] == "red" else "would not sponsor: ") + m["why"]
+            out.append(_finding(m["stance"], "", m["text"], "rejection", label))
+    return out
+
+
+def row_stance(row, marks=()):
+    """The stance of one batch row (see _decide)."""
+    d = row.get("detail") or {}
+    w = d.get("workauth") or {}
+    read = w.get("read") or ("page" if (d.get("verdict") or {}).get("readable") else None)
+    findings = _page_findings(d) + _verdict_findings(d) + _mark_findings(row.get("company") or "", marks)
+    return _decide(findings, read=read, kept=d.get("kept"))
+
+
 def bans(conn=None):
-    """The do-not-apply list: every company no posting is offered from, and why.
+    """The do-not-apply list: every company no posting is offered from, and why. Red only.
 
     -> [{"company", "source", "why", "text", "date", "app_id", "role"}], by company name
 
@@ -349,6 +454,13 @@ def bans(conn=None):
     return out
 
 
+def yellow_marks(conn=None):
+    """The companies a rejection over sponsorship alone marked yellow (not banned), by name."""
+    out = [m for m in _marks(conn) if m["stance"] == "yellow"]
+    out.sort(key=lambda m: (m["company"].casefold(), m["app_id"]))
+    return out
+
+
 def _with_db(fn):
     """Call fn(conn) for a reader that must not create the jobs database: fn(None) when there is none."""
     if not os.path.exists(DB_PATH):
@@ -361,9 +473,54 @@ def _with_db(fn):
 
 
 def work_auth_blocks():
-    """{application id: {"source", "kind", "text", "date", "why"}} for the Applications tab: the
-    applications that put their company on the do-not-apply list. Never creates the jobs database."""
-    return {a["id"]: dict(block, why=_why(block)) for a, block in _with_db(_blocks)}
+    """{application id: {"source", "kind", "text", "date", "why", "stance"}} for the Applications tab:
+    the applications whose rejection was over work authorization, red (it put the company on the list) or
+    yellow (sponsorship only). Never creates the jobs database."""
+    return {a["id"]: dict(block, why=_why(block)) for a, block in _with_db(_all_blocks)}
+
+
+def _app_findings(a, rows_by_app, marks):
+    """Everything known about the posting and the company behind one application."""
+    out = []
+    for e in a.get("events") or []:
+        text = e.get("work_auth") or ""
+        if not text:
+            continue
+        if e.get("kind") == "rejection":
+            found = workauth.reason(text) or {"kind": e.get("work_auth_kind") or "sponsorship", "text": text}
+            out.append(_finding(workauth.stance_of(found["kind"]), found["kind"], found["text"], "rejection"))
+        else:
+            out += [_finding(f["stance"], f["kind"], f["text"], "mail")
+                    for f in workauth.stance(text)["evidence"]]
+    row = rows_by_app.get(a["id"])
+    if row is not None:
+        out += _page_findings(row["detail"]) + _verdict_findings(row["detail"])
+    man = (a.get("manual") or {}).get("work_auth")
+    if man == "yes":
+        out.append(_finding("red", "", "", "manual", "you marked it as a visa or citizenship rejection"))
+    others = [m for m in marks if m["app_id"] != a["id"]]
+    out += _mark_findings(tracker.app_company(a), others)
+    if man == "no":                    # "not a visa rejection": the rejection evidence does not count
+        out = [f for f in out if f["source"] != "rejection"]
+    return out
+
+
+def app_stances():
+    """{application id: stance} for the Applications tab, one chip per application (see _decide). Never
+    creates the jobs database."""
+    def work(conn):
+        rows = state.applied_rows(conn) if conn is not None else []
+        by_app = {r["app_id"]: r for r in rows if r.get("app_id")}
+        marks = _marks(conn)
+        out = {}
+        for a in tracker.load(APP_DIR)["apps"]:
+            row = by_app.get(a["id"])
+            read = ((row["detail"] or {}).get("workauth") or {}).get("read") if row else None
+            if read is None and any("work_auth" in e for e in a.get("events") or []):
+                read = "mail"
+            out[a["id"]] = _decide(_app_findings(a, by_app, marks), read=read)
+        return out
+    return _with_db(work)
 
 
 def closed_by_rejection():
@@ -373,8 +530,8 @@ def closed_by_rejection():
 
 
 def _exclusions(conn):
-    """Everything a listing is checked against. The companies a rejection closed come first, so a posting
-    hidden for that reason says so and not "already applied"; then state.exclusion_union."""
+    """Everything a listing is checked against. The companies a red rejection closed come first, so a
+    posting hidden for that reason says so and not "already applied"; then state.exclusion_union."""
     closed = [{"company": tracker.app_company(a), "title": None, "kind": "banned", "note": _why(block)}
               for a, block in _blocks(conn)]
     return closed + state.exclusion_union(conn, applications=_applications())
@@ -505,8 +662,10 @@ def _view(conn, rows):
     And a Workday row whose posting has not been read yet gets the skills his resume gives on its own,
     so there is a list to type from before any page is fetched."""
     rows = _with_overlaps(conn, rows)
+    marks = _marks(conn)
     profile = False                     # False: not loaded yet. None: there is no file.
     for r in rows:
+        r["stance"] = row_stance(r, marks)
         r["workday"] = skills.is_workday(r["url"])
         if r["workday"] and r["status"] == "shown" and not (r["detail"] or {}).get("skills"):
             if profile is False:
@@ -587,6 +746,48 @@ def set_sweep(conn, floor):
     return {"sweep_floor": state.sweep_floor(conn)}
 
 
+def _is_closed(row):
+    """True when the row's posting was last seen closed (see closed.py)."""
+    return ((row.get("detail") or {}).get("closed") or {}).get("state") == "closed"
+
+
+def _waiting_rows(rows):
+    """The rows still waiting on him: shown, not red (unless kept), not closed. These are what "N rows
+    open" counts and what a report covers."""
+    return [r for r in rows if r["status"] == "shown" and not (r.get("stance") or {}).get("blocked")
+            and not _is_closed(r)]
+
+
+def _retire_blocked(conn, batch, rows):
+    """Mark the red rows of `rows` skipped, keeping why on each. -> the positions retired."""
+    if batch is None or not rows:
+        return set()
+    marks = _marks(conn)
+    gone = {}
+    for r in rows:
+        st = row_stance(r, marks)
+        if st["blocked"]:
+            gone[r["position"]] = st
+    for pos, st in gone.items():
+        state.set_row_detail(conn, batch["id"], pos, "retired",
+                             {"why": "not_eligible", "label": st["why"], "text": st["text"]})
+    if gone:
+        state.mark(conn, batch["id"], sorted(gone), "skipped")
+    return set(gone)
+
+
+def keep_row(conn, position, keep=True):
+    """He disagrees with a red chip: keep the row in the batch anyway (or undo that). The chip stays red,
+    with the evidence, so the decision is his and visible. -> the row's stance."""
+    b = _require_open(conn)
+    row = next((r for r in state.batch_rows(conn, b["id"]) if r["position"] == int(position)), None)
+    if row is None:
+        raise ValueError("no position %s in this batch" % position)
+    state.set_row_detail(conn, b["id"], row["position"], "kept", bool(keep))
+    row = next(r for r in state.batch_rows(conn, b["id"]) if r["position"] == int(position))
+    return row_stance(row, _marks(conn))
+
+
 def prepare(conn, n=20, fetch=True, now=None, opener=None):
     """Assemble the next batch.
 
@@ -622,7 +823,13 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
 
     current = state.open_batch(conn)
     carried = _unreported(conn, current)
-    fresh = ordered[: max(0, n - len(carried))]
+    # A red row leaves here: it is marked skipped with the reason kept, so the search box can say why it
+    # went. One he kept by hand stays. The rest carry over as before, but only the open ones count toward
+    # n: a closed posting (or one that may have closed) is carried along at the bottom without taking a
+    # new posting's place.
+    out_red = _retire_blocked(conn, current, carried)
+    carried = [r for r in carried if r["position"] not in out_red]
+    fresh = ordered[: max(0, n - len([r for r in carried if not _is_closed(r)]))]
 
     created = False
     if fresh:
@@ -637,7 +844,7 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
         bid = current["id"] if current else None
 
     out_rows = _view(conn, state.batch_rows(conn, bid)) if bid is not None else []
-    live = [r for r in out_rows if r["status"] == "shown"]
+    live = _waiting_rows(out_rows)
     floor = state.sweep_floor(conn)
     swept = sum(1 for e in fresh if e["key"] in swept_keys)
     sweep_left = len(swept_keys) - swept
@@ -683,7 +890,7 @@ def _empty_status(now):
             "letter_doc": letter_doc_path(),
             "seed_problem": _seed_problem(os.path.exists(SEED_PATH), False, False, None),
             "verifier": _verifier_name(), "key_name": KEY_NAME, "cutoff": None,
-            "cutoff_date": DEFAULT_CUTOFF, "sweep_floor": None, "bans": []}
+            "cutoff_date": DEFAULT_CUTOFF, "sweep_floor": None, "bans": [], "marks": []}
 
 
 def status(now=None):
@@ -696,7 +903,7 @@ def status(now=None):
     """
     now = int(now if now is not None else time.time())
     if not os.path.exists(DB_PATH):
-        return dict(_empty_status(now), bans=bans(None))
+        return dict(_empty_status(now), bans=bans(None), marks=yellow_marks(None))
     conn = connect()
     try:
         out = _empty_status(now)
@@ -707,13 +914,13 @@ def status(now=None):
         cutoff = state.watermark(conn)
         out.update(
             ready=True, batch_id=b["id"] if b else None, rows=rows,
-            unreported=[r["position"] for r in rows if r["status"] == "shown"],
+            unreported=[r["position"] for r in _waiting_rows(rows)],
             last_batch=({"batch_id": last["id"], "created_at": last["created_at"],
                          "closed_at": last["closed_at"]} if last else None),
             last_prepare=state.load_summary(conn), seed_age=seed,
             seed_stale=bool(seed and seed["days"] > SEED_STALE_DAYS),
             seed_imported=imported, seed_file=have_file, seed_problem=problem, cutoff=cutoff or None,
-            sweep_floor=state.sweep_floor(conn), bans=bans(conn))
+            sweep_floor=state.sweep_floor(conn), bans=bans(conn), marks=yellow_marks(conn))
         if cutoff:
             out["cutoff_date"] = datetime.datetime.fromtimestamp(
                 cutoff, datetime.timezone.utc).date().isoformat()
@@ -729,7 +936,10 @@ def unreported_count():
     conn = connect()
     try:
         b = state.open_batch(conn)
-        return len(_unreported(conn, b)) if b else 0
+        if not b:
+            return 0
+        marks = _marks(conn)
+        return len([r for r in _unreported(conn, b) if not _is_closed(r) and not row_stance(r, marks)["blocked"]])
     finally:
         conn.close()
 
@@ -741,7 +951,7 @@ def open_batch(conn):
         return None
     rows = _view(conn, state.batch_rows(conn, b["id"]))
     return {"batch_id": b["id"], "rows": rows,
-            "unreported": [r["position"] for r in rows if r["status"] == "shown"]}
+            "unreported": [r["position"] for r in _waiting_rows(rows)]}
 
 
 # ----------------------------------------------------------------------------
@@ -758,13 +968,15 @@ def _require_open(conn):
 def report_through(conn, position):
     """ "Applied through 13": report every unreported row from 1 to `position` of the open batch.
 
-    -> {"reported", "counted", "already_tracked", "daily", "remaining"}
+    -> {"reported", "counted", "already_tracked", "daily", "remaining", "passed_over"}
 
     counted          applications this report is what counted (the daily counter went up by this much)
     already_tracked  rows whose tracker record already existed, e.g. the mail scan found the confirmation
                      first. Such a row still counts if nothing had counted it yet: counted is not "new".
     daily            the counter as of the last row that counted, or None if none did
     remaining        positions still unreported. They stay 'shown'; nothing is skipped on his behalf.
+    passed_over      positions in range that were not reported because they are red (not kept) or closed:
+                     the tab shows those apart, so "through 13" counts the rows he could apply to.
     """
     b = _require_open(conn)
     rows = state.batch_rows(conn, b["id"])
@@ -772,12 +984,16 @@ def report_through(conn, position):
     if not 1 <= position <= len(rows):
         raise ValueError("position %d is outside this batch (1-%d)" % (position, len(rows)))
 
-    done, app_ids = [], {}
+    marks = _marks(conn)
+    done, app_ids, passed = [], {}, []
     counted = already = 0
     daily = None
     try:
         for r in rows:
             if r["position"] > position or r["status"] != "shown":
+                continue
+            if _is_closed(r) or row_stance(r, marks)["blocked"]:
+                passed.append(r["position"])
                 continue
             res = report.report_applied(r["company"], r["title"], link=r["url"] or "")
             done.append(r["position"])
@@ -791,7 +1007,7 @@ def report_through(conn, position):
             state.mark(conn, b["id"], done, "applied", app_ids=app_ids)
     left = [r["position"] for r in state.batch_rows(conn, b["id"]) if r["status"] == "shown"]
     return {"reported": len(done), "counted": counted, "already_tracked": already, "daily": daily,
-            "remaining": left}
+            "remaining": left, "passed_over": passed}
 
 
 def skip(conn, positions):
@@ -817,12 +1033,12 @@ def close_batch(conn):
 
 def _stance_record(page):
     """What a fetched posting page says about work authorization, as it is kept on a row under
-    "workauth": {"kind", "text", "read"}. kind is None when the page closes the role to nobody; read is
-    "page", or "unreadable" for a page that could not be read."""
+    "workauth": workauth.stance's answer plus "read". stance is gray, kind None and text "" when the page
+    says nothing; read is "page", or "unreadable" for a page that could not be read."""
     readable = bool(page.get("readable"))
-    found = workauth.restriction(page.get("text") or "") if readable else None
-    return {"kind": found["kind"] if found else None, "text": found["text"] if found else "",
-            "read": "page" if readable else "unreadable"}
+    found = workauth.stance(page.get("text") or "") if readable else workauth.stance("")
+    return {"stance": found["stance"], "kind": found["kind"], "text": found["text"],
+            "evidence": found["evidence"], "read": "page" if readable else "unreadable"}
 
 
 def _keep_page(conn, batch_id, row, page, profile):
@@ -1161,7 +1377,16 @@ def why_dropped(conn, company):
                     "applied": "was in batch %d at position %d; you applied",
                     "skipped": "was in batch %d at position %d; you skipped it",
                     "carried": "was in batch %d at position %d and carried forward"}[h["status"]]
-            item.update(status="shown", text=("It " + word + ".") % (h["batch_id"], h["position"]))
+            text = ("It " + word + ".") % (h["batch_id"], h["position"])
+            retired = (h.get("detail") or {}).get("retired") or {}
+            if h["status"] == "skipped" and retired.get("why") == "not_eligible":
+                text = ("It was in batch %d at position %d and was taken out as not eligible: %s%s."
+                        % (h["batch_id"], h["position"], retired.get("label") or "red",
+                           (' ("%s")' % retired["text"]) if retired.get("text") else ""))
+            elif h["status"] == "skipped" and retired.get("why") == "closed":
+                text = ("It was in batch %d at position %d and was taken out because the posting closed (%s)."
+                        % (h["batch_id"], h["position"], retired.get("label") or "checked"))
+            item.update(status="shown", text=text)
             out.append(item)
             continue
         # A carried-over or self-pending row would otherwise "exclude" itself; history handled those above.
