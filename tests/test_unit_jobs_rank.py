@@ -24,14 +24,14 @@ class Explanation(unittest.TestCase):
         self.assertEqual(e["score"], sum(p["points"] for p in e["parts"]))
         texts = " ".join(p["text"] for p in e["parts"])
         self.assertIn("model-building", texts)
-        self.assertIn("Large firm", texts)
+        self.assertIn("Strong firm", texts)                # DoorDash is in the +4 tier
         self.assertIn("Seattle", texts)
         self.assertIn("Master's", texts)
         for p in e["parts"]:
             self.assertTrue(p["text"].endswith("."), p)
             self.assertTrue(p["label"] and len(p["label"]) < 30, p)       # the one-line summary stays short
         self.assertEqual([p["label"] for p in e["parts"]][:3],
-                         ["model-building work", "large firm", "Seattle, WA"])
+                         ["model-building work", "strong firm", "Seattle, WA"])
 
 
 class WorkType(unittest.TestCase):
@@ -46,7 +46,7 @@ class WorkType(unittest.TestCase):
         small_swe = E(company="Tiny Co", title="Software Engineer Intern",
                       locs=("Des Moines, IA",))
         self.assertLess(risk["score"], small_swe["score"])
-        self.assertLessEqual(risk["score"], 0)      # -6 work, +3 firm, +3 NYC
+        self.assertLessEqual(risk["score"], 1)      # -6 work, +4 strong firm, +3 NYC
 
     def test_labeling_is_evaluation_work(self):
         e = E(company="Waymo", title="Software Engineering Intern - Labeling")

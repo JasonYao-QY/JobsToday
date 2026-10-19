@@ -132,6 +132,17 @@ class UserError(Exception):
     pass
 
 
+def _work_auth(ask, otherwise):
+    """ask(), or `otherwise` when it fails. Who is on the do-not-apply list is worked out in jobs/ and
+    needs its database. The Applications tab and a mail scan only add that answer to what they show, so
+    neither stops working because it could not be had; the Jobs tab is where the failure is reported."""
+    try:
+        return ask()
+    except Exception as e:
+        log("ERROR in %s: %s\n%s" % (getattr(ask, "__name__", "the do-not-apply list"), e, traceback.format_exc()))
+        return otherwise
+
+
 def parse_duration(tok):
     """'75m', '90min', '1h', '1.5h', '1h30m' -> minutes, else None."""
     m = DUR_RE.match(tok or "")
@@ -550,10 +561,14 @@ class Api(object):
     @safe
     def apps(self):
         tr = self._tracker()
+        # Whether a rejection was over a visa is the tracker's rule, but one of its inputs (what the
+        # posting said) is known only to jobs/, so the answer is asked for there.
+        blocks = _work_auth(JOBS.work_auth_blocks, {})
         rows = []
         for a in tr["apps"]:
             r = TR.derive(a)
             r["ckey"] = TR.company_key(r["company"])
+            r["block"] = blocks.get(a["id"])
             for e in r["events"]:
                 e["date_fmt"] = short_date(e["date"])
             for k in ("applied", "last", "stage_date", "ended"):
@@ -653,10 +668,24 @@ class Api(object):
         progress("Fetching the feed…")
         with contextlib.closing(JOBS.connect()) as conn:
             out = JOBS.prepare(conn, n=n)
+            # Every row shows pay, and a Workday row the skills to enter. Reading them opens each posting
+            # once; no key and no model are involved.
+            progress("Reading the postings…")
+            JOBS.read_postings(conn, progress=lambda done, total: progress(
+                "Reading the postings: %d of %d…" % (done, total)))
+            # A rejection is held against what its posting said. Applications reported before that was
+            # read have theirs read now, once each; after the first time there is usually nothing to do.
+            JOBS.read_applied(conn, progress=lambda done, total: progress(
+                "Reading the postings you applied to: %d of %d…" % (done, total)))
         return {"kind": "prepare", "batch_id": out["batch_id"], "created": out["created"],
                 "rows": len(out["rows"]), "requested": out["requested"], "found": out["found"],
                 "added": out["added"], "carried": out["carried"], "short": out["short"],
-                "feed_error": out["feed"]["error"]}
+                "swept": out["swept"], "feed_error": out["feed"]["error"]}
+
+    @safe
+    def jobs_sweep(self, floor):
+        """Turn the backlog sweep on (a score floor) or off (empty). Takes effect at the next Prepare."""
+        return self._jobs_call(JOBS.set_sweep, floor, writes=True)
 
     @safe
     def jobs_verify(self, position):
@@ -674,6 +703,23 @@ class Api(object):
         with contextlib.closing(JOBS.connect()) as conn:
             v = JOBS.verify_row(conn, position)
         return {"kind": "verify", "position": position, "verdict": v}
+
+    @safe
+    def jobs_skills(self, position):
+        """Read one Workday row's posting for the skills to enter. A page fetch, so off the UI thread."""
+        try:
+            position = int(position)
+        except (TypeError, ValueError):
+            raise UserError("which row?")
+        if not self._jobs.start(self._jobs_skills_work, position):
+            return {"started": False, "running": True}
+        return {"started": True}
+
+    def _jobs_skills_work(self, progress, position):
+        progress("Reading posting %d for its skills…" % position)
+        with contextlib.closing(JOBS.connect()) as conn:
+            got = JOBS.skills_row(conn, position)
+        return {"kind": "skills", "position": position, "matched": got["matched"], "read": got["read"]}
 
     @safe
     def jobs_letter(self, position):
@@ -794,10 +840,17 @@ class Api(object):
     def _scan_work(self, progress, cfg, history):
         log("scan: START (history=%s) accounts=%s history_since=%s" % (history, cfg["accounts"], cfg.get("history_since")))
         t0 = time.time()
+        before = _work_auth(JOBS.closed_by_rejection, None)
         res = scan_all(cfg, progress=progress, history=history)
-        log("scan: FINISHED in %.0fs, %d relevant messages, per account %s, errors %s, tracker %s"
-            % (time.time() - t0, res["found"], res["counts"], res["errors"] or "none", res.get("tracker")))
-        return {"found": res["found"], "errors": res["errors"], "tracker": res.get("tracker")}
+        # A rejection that turns out to be over a visa puts its company on the do-not-apply list. Nothing
+        # is written for that (the list is worked out from the records), so "what did this scan add" is
+        # the difference between asking before and asking after.
+        after = _work_auth(JOBS.closed_by_rejection, None)
+        closed = [c for c in after if c not in before] if before is not None and after is not None else []
+        log("scan: FINISHED in %.0fs, %d relevant messages, per account %s, errors %s, tracker %s, closed %s"
+            % (time.time() - t0, res["found"], res["counts"], res["errors"] or "none", res.get("tracker"),
+               closed or "none"))
+        return {"found": res["found"], "errors": res["errors"], "tracker": res.get("tracker"), "closed": closed}
 
 
 # ----------------------------------------------------------------------------

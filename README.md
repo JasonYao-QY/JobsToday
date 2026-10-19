@@ -17,9 +17,11 @@ living somewhere else, and no reliable answer to "how many applications are actu
 three in one place, on one machine, with no account and no server.
 
 There is no web server and no localhost port. The network is used for three things, each started by a
-button: the IMAP connection to Gmail (Check mail), a download of the public SimplifyJobs listing file from
-GitHub (Prepare, on the Jobs tab), and, only if you set an API key, one posting's page and one request to
-the Anthropic API when you open that posting to have it checked.
+button: the IMAP connection to Gmail (Check mail); on the Jobs tab, Prepare downloads the public
+SimplifyJobs listing file from GitHub and then opens each new row's posting page once to read its pay,
+its sponsorship line and, on Workday, the skills it asks for;
+and, only if you set an API key, one request to the Anthropic API when you ask for a posting to be
+checked or a letter drafted.
 
 ## Requirements
 
@@ -50,14 +52,16 @@ cp .env.example .env  # optional local settings; git-ignored
 - **Applications** — one record per application, kept permanently in `applications.json`. Totals, a per-week
   chart, and each application's stage: Applied → Assessment → Assessment done → Interview → Offer, or
   Rejected. Open one to see its emails, move a mis-attached email, merge duplicates, override the stage or
-  status, add a note, or delete it so rescans don't bring it back.
+  status, say whether a rejection was over a visa, add a note, or delete it so rescans don't bring it back.
 - **Mail accounts** — add an account with a Google app password, tested over IMAP and saved to the Keychain.
 - **Jobs** — a numbered batch of postings from the SimplifyJobs Summer 2027 list: new since you last looked,
   not already applied to, and not ruled out by the listing's own tags. Each row shows the city picked from a
   multi-city posting, the resume variant that fits, and why it ranked where it did. Work down the list, type
   how far you got ("applied through 13"), and those go to Applications and the daily counter. Rows you did
   not reach stay open and lead the next batch; rows you skip are gone for good. A search box answers "why
-  isn't this company here?".
+  isn't this company here?". An application on Workday comes with up to ten skills to type into its form,
+  and a company that rejects you over a visa or citizenship goes on the do-not-apply list at the bottom of
+  the tab.
 - Keys: `N` add, `← →` days, `T` today, `⌘1/2/3/4/5` views, `⌘R` check mail, `Esc` cancel.
 
 ## Mail scan
@@ -74,6 +78,13 @@ App passwords) and stores it in the macOS Keychain under the service `today-mail
   count.
 - **NOTE** — other mail with an urgent-looking subject, excluding newsletters.
 - **APPLD** — application confirmations, counted but not listed.
+
+Every job email is also read for one sentence: the one that says the job is closed to somebody who needs a
+visa. A rejection is read for a reason given ("we are unable to sponsor"). Other job mail is read the way a
+posting is, because some confirmation emails paste the whole posting under the thank-you, sponsorship
+paragraph included. Those run long, so one that says nothing in the 24 KB a scan reads of every message is
+fetched once more, up to 100 KB. Only that sentence is kept, never the message. Mail scanned before the scan
+asked this is fetched once more at the next Check mail and asked the same question.
 
 An account's first scan reads everything since `history_since` (in `config.json`, changeable on the Mail
 accounts page) and can take a few minutes; later scans read only what they haven't seen. Matching an email
@@ -97,6 +108,39 @@ eligible, the batch has seven rows and says so.
   companies to avoid and applications that never sent a confirmation.
 - **What you have seen.** A posting shown once is not offered again. A cutoff date, set on first run, keeps
   the backlog from before you started out of the first batch.
+- **The backlog, from the top down.** The cutoff also hides postings nobody looked at, and the firms that
+  recruit early are mostly in there. Put a score in **Backlog from score** and postings from before the
+  cutoff that rank at or above it are offered beside the new ones, in the same order, marked Backlog.
+  Below that score the backlog stays shut. A swept posting is retired by being shown like any other, so
+  the sweep runs out by itself; clear the field to turn it off sooner.
+- **Expected pay.** Every row shows a figure in dollars an hour. It is the posting's own when the posting
+  gives one that holds up, converted from whatever period it was quoted in (a month, a week, twice a
+  month, a year) with the posting's words kept beside it. When the posting gives none, or one that does
+  not hold up (no unit, a rate no internship pays, a band too wide to mean anything), the row shows an
+  estimate for the firm's tier instead, marked with a `~`, and says why. Reading pay needs no key: it is
+  done by pattern on the page. Having a row verified replaces that reading with the verifier's.
+- **Workday skills.** Workday's application form has a Skills box. A row whose link is on Workday
+  (`myworkdayjobs.com`, `myworkdaysite.com`) lists up to ten skills to type into it: the ones the posting
+  names first, then the rest in your resume's own order. Every one of them is named in
+  `jobs-data/resume.json`, as an item of a `Skills:` line or as a tool one of the bullets mentions, so
+  the form never claims a skill no resume of yours backs. The variant that row picked comes first. A
+  skill only another variant carries is offered when the posting asks for it, or when the picked variant
+  runs out before ten; it is shown in italics and named in the note under the list. The list is set
+  against the posting by the same page read that finds the pay, with no key. Click a skill to copy it.
+- **The do-not-apply list.** A company that turns you down over a visa or citizenship is not offered
+  again. Rejection emails almost never say why, so the answer is put together from three places: the
+  rejection email, when it does give the reason; the posting quoted in that application's own mail; and,
+  for an application reported from this tab, what its posting said (read off the page at Prepare, or
+  quoted by the verifier). A company goes on the list when the email gives the reason, or when it rejected
+  you with no assessment or interview in between and its posting would not sponsor, wanted a citizen or
+  permanent resident, or needed a clearance. That second case is an inference, and the list says so. Each
+  entry shows the sentence it rests on. Lift one, or ban a company by hand, with the Visa rejection
+  answer on the application. Nothing is stored for the list: it is worked out from `applications.json`
+  and the batch rows on every read, next to the `banned` entries of the seed file. An application
+  reported before its posting had been read gets the page read once at the next Prepare.
+- **Ranking.** A score is a sum of named parts, shown on every row: the kind of work, the firm's tier, the
+  city, and a few one-point adjustments. The tiers are three lists in `jobs/rank.py` worth 6, 4 and 2; a
+  firm on none of them scores 0 there. They are data: moving a name between lists is the whole edit.
 - **Verification is optional and lazy.** The listing file says nothing about sponsorship, citizenship or
   class standing. With `TODAY_LLM_KEY` set in `.env`, opening a row reads that one posting and checks it,
   and the answer is cached against the page text. Without the key the tab works the same and marks the
@@ -122,7 +166,8 @@ plans.py  daily.py  deadlines.py  inbox.py    one feature each, public surface i
 mail.py        IMAP, classifier, scan; the only module that touches mail credentials
 tracker.py     applications (applications.json)
 report.py      "I applied to X", shared by the CLI and the window
-jobs/          the Jobs tab: listings, filters, rank, verify, letter, docxout, state, and batch.py
+workauth.py    one question, asked of a posting or an email: is this job closed to a visa holder? Pure
+jobs/          the Jobs tab: listings, filters, rank, pay, skills, verify, letter, docxout, state, and batch.py
                together and is the only module there that touches the rest of the app or the API key
 background.py  one long-running job at a time for the window (the mail scan; preparing a batch)
 store.py  timeutil.py  textutil.py  env.py    leaves: depend on nothing

@@ -14,6 +14,31 @@ Rules this module exists to keep:
 
   The watermark never moves. It is the one-time backlog cutoff, set on first run.
 
+  The backlog comes back only through a sweep. The cutoff hid several hundred postings he had never
+  looked at, most of the trading-firm and big-tech reqs among them, because those post in July to
+  September. A sweep is a score floor he sets: while it is on, a posting from before the cutoff that
+  ranks at or above the floor is offered beside the new ones, in the same order and marked as backlog.
+  Below the floor the backlog stays shut. A swept row is retired by being shown, so the sweep runs out
+  by itself and needs no end date.
+
+  Every row carries a pay figure. It is our estimate until the posting has been read and the posting's
+  own figure after, unless that figure does not hold up (pay.py says what that means). read_postings()
+  does the reading: it fetches each open row's page once, with no key and no model, which makes it the
+  one network step here that is not lazy. When he has a row verified, the verifier's reading of the pay
+  replaces a figure found by pattern, because it read the whole posting.
+
+  A page is read once, for everything. The same fetch that gives the pay gives the sentence, if there is
+  one, that closes the role to someone who needs a visa (workauth.py), and for a Workday application
+  the skills to type into its form (skills.py). Both are kept on the row. read_applied() does the first
+  of those for rows he applied to before that sentence was looked for.
+
+  A company that turned him down over a visa stays out. Rejections do not say why, so the test is in
+  tracker.work_auth_block: the email gives the reason, or he was rejected with nothing in between and
+  the posting he applied to would not sponsor. What the posting said is known here and nowhere else (the
+  row he reported the application from), so this module passes it in. Such a company is treated as
+  banned from then on. Nothing is stored for it: the list is worked out from applications.json and the
+  rows every time, so lifting one on the Applications tab is all it takes to bring a company back.
+
   Never pad. Supply is thinner than his 20-a-day target, so a short batch is the normal case; prepare()
   returns the number asked for and the number found and leaves the wording to the tab.
 
@@ -22,10 +47,12 @@ Rules this module exists to keep:
   The LLM key (TODAY_LLM_KEY in .env) is read here, handed to verify.LLMVerifier, and never stored, logged
   or returned. With no key the batch still works and says it is unverified.
 
-Public: connect, bootstrap, status, unreported_count, prepare, open_batch, report_through, skip, close_batch,
-verify_row, why_dropped
+Public: connect, bootstrap, status, unreported_count, prepare, set_sweep, read_postings (read_pay is
+its older name), read_applied, open_batch, report_through, skip, close_batch, verify_row, skills_row,
+bans, work_auth_blocks, closed_by_rejection, why_dropped
 """
 
+import concurrent.futures
 import datetime
 import os
 import time
@@ -34,9 +61,10 @@ import urllib.error
 import env
 import report
 import tracker
+import workauth
 from store import APP_DIR
 
-from jobs import docxout, filters, letter, listings, rank, state, verify
+from jobs import docxout, filters, letter, listings, pay, rank, skills, state, verify
 
 __all__ = [
     "DATA_DIR",
@@ -45,11 +73,19 @@ __all__ = [
     "status",
     "unreported_count",
     "prepare",
+    "set_sweep",
+    "read_postings",
+    "read_pay",
+    "read_applied",
     "open_batch",
     "report_through",
     "skip",
     "close_batch",
     "verify_row",
+    "skills_row",
+    "bans",
+    "work_auth_blocks",
+    "closed_by_rejection",
     "write_letter",
     "save_letter",
     "letter_doc_path",
@@ -81,6 +117,11 @@ SEED_STALE_DAYS = 21
 # What Api.version() stats to notice a change. In WAL mode a write lands in the -wal file first and reaches
 # the main file only at a checkpoint, so the main file's mtime alone can miss it.
 WATCH_PATHS = (DB_PATH, DB_PATH + "-wal")
+
+# Reading pay opens every open row's posting, so it is kept short: a page that has not answered in this
+# many seconds is treated as unreadable and tried again at the next Prepare.
+PAY_FETCH_TIMEOUT = 15
+PAY_WORKERS = 6
 
 # tracker.role_sim is a 0..1 similarity, not a yes/no. This is the threshold tracker.match itself uses to
 # call two "applied" events the same role, so a listing is excluded exactly when a confirmation email for
@@ -209,6 +250,137 @@ def _seed_age(conn, now):
 
 
 # ----------------------------------------------------------------------------
+# the do-not-apply list
+# ----------------------------------------------------------------------------
+
+def _row_stance(detail):
+    """What the posting behind a row says about work authorization -> {"kind", "text"} or None.
+
+    Two readers may have been over the posting. read_postings() looks for the sentence by pattern and
+    keeps it under "workauth". A verifier, when he had the row verified, quotes its evidence for the
+    sponsorship, citizenship and clearance checks; that quote counts only for a check it failed, and only
+    when the quoted words themselves say so, because the verifier fails "must be authorized to work in
+    the US" too and CPT is that authorization."""
+    detail = detail or {}
+    w = detail.get("workauth") or {}
+    if w.get("kind") and w.get("text"):
+        return {"kind": w["kind"], "text": w["text"]}
+    checks = (detail.get("verdict") or {}).get("checks") or {}
+    for name in ("sponsorship", "citizenship", "clearance"):
+        c = checks.get(name) or {}
+        if c.get("ok") is False:
+            found = workauth.restriction(c.get("evidence") or "")
+            if found:
+                return found
+    return None
+
+
+def _posting_for(a, restricted):
+    """The stance of the posting application `a` went to, when it was reported from the Jobs tab.
+
+    restricted  [(row, stance)] for the reported rows whose posting restricts work authorization
+    The row is the one that carries the application's id. A confirmation email sometimes words the role
+    so differently that the tracker files it as a second record; for that record the row is found the
+    way mail is matched, same company and same role, or the company's only such row when the record
+    names no role."""
+    mine = [st for row, st in restricted if row["app_id"] == a["id"]]
+    if mine:
+        return mine[0]
+    company, role = tracker.app_company(a), tracker.app_role(a)
+    same = [(row, st) for row, st in restricted if tracker.same_company(row["company"], company)]
+    if role:
+        same = [(row, st) for row, st in same if _same_role(row["title"], role)]
+    elif len(same) != 1:
+        same = []
+    return same[0][1] if same else None
+
+
+def _blocks(conn):
+    """[(application, block)]: every application whose company a visa or citizenship rejection closed.
+    `block` is tracker.work_auth_block's answer. conn None means there is no jobs database yet, so no
+    row is known and only what the mail itself says can count."""
+    rows = state.applied_rows(conn) if conn is not None else []
+    restricted = [(r, st) for r, st in ((r, _row_stance(r["detail"])) for r in rows) if st]
+    out = []
+    for a in tracker.load(APP_DIR)["apps"]:
+        company = tracker.app_company(a)
+        if not company or company == "?":
+            continue
+        block = tracker.work_auth_block(a, posting=_posting_for(a, restricted) if restricted else None)
+        if block:
+            out.append((a, block))
+    return out
+
+
+def _why(block):
+    """A block in words: what the list shows, and the reason the search box gives for a hidden posting."""
+    label = workauth.KIND_LABEL.get(block["kind"], "")
+    if block["source"] == "manual":
+        return "you marked it as a visa or citizenship rejection"
+    if block["source"] == "email":
+        return "the rejection of %s gives the reason%s" % (block["date"], " (%s)" % label if label else "")
+    return ("rejected %s with no assessment or interview, and the posting says: %s"
+            % (block["date"], label or "it is closed to candidates who need work authorization"))
+
+
+def bans(conn=None):
+    """The do-not-apply list: every company no posting is offered from, and why.
+
+    -> [{"company", "source", "why", "text", "date", "app_id", "role"}], by company name
+
+    source  "seed" or "manual": an entry of kind `banned` in the exclusion table (the seed file, or one
+            added by hand). app_id is None; the file is where it is changed.
+            "email", "posting" or "marked": worked out from a rejection (see tracker.work_auth_block;
+            "marked" is its "manual"). app_id is the application to lift it on.
+    text    the sentence relied on, from the email or the posting; "" when there is none to quote
+    """
+    out = []
+    if conn is not None:
+        for e in state.list_exclusions(conn):
+            if e["kind"] == "banned" and not e["title"]:
+                out.append({"company": e["company"], "source": e["origin"], "why": e["note"] or "",
+                            "text": "", "date": "", "app_id": None, "role": ""})
+    for a, block in _blocks(conn):
+        out.append({"company": tracker.app_company(a),
+                    "source": "marked" if block["source"] == "manual" else block["source"],
+                    "why": _why(block), "text": block["text"], "date": block["date"], "app_id": a["id"],
+                    "role": tracker.app_role(a)})
+    out.sort(key=lambda b: (b["company"].casefold(), b["app_id"] or ""))
+    return out
+
+
+def _with_db(fn):
+    """Call fn(conn) for a reader that must not create the jobs database: fn(None) when there is none."""
+    if not os.path.exists(DB_PATH):
+        return fn(None)
+    conn = connect()
+    try:
+        return fn(conn)
+    finally:
+        conn.close()
+
+
+def work_auth_blocks():
+    """{application id: {"source", "kind", "text", "date", "why"}} for the Applications tab: the
+    applications that put their company on the do-not-apply list. Never creates the jobs database."""
+    return {a["id"]: dict(block, why=_why(block)) for a, block in _with_db(_blocks)}
+
+
+def closed_by_rejection():
+    """The companies a rejection has closed, by name. The mail scan asks before and after, to say what
+    it just added. Never creates the jobs database."""
+    return sorted({tracker.app_company(a) for a, _ in _with_db(_blocks)})
+
+
+def _exclusions(conn):
+    """Everything a listing is checked against. The companies a rejection closed come first, so a posting
+    hidden for that reason says so and not "already applied"; then state.exclusion_union."""
+    closed = [{"company": tracker.app_company(a), "title": None, "kind": "banned", "note": _why(block)}
+              for a, block in _blocks(conn)]
+    return closed + state.exclusion_union(conn, applications=_applications())
+
+
+# ----------------------------------------------------------------------------
 # prepare
 # ----------------------------------------------------------------------------
 
@@ -226,15 +398,29 @@ def _load_listings(fetch, opener):
     return listings.load(CACHE_DIR, company_key=_company_key), feed
 
 
-def _row(entry):
+def _pay(company, track, city=None, posting=None, read_from=None, strict=True):
+    """pay.expected for one row. The firm's tier and the row's city are looked up here, so pay.py stays a
+    leaf that knows nothing about the ranker or the feed. With no `posting` this is the estimate."""
+    tier = rank.firm_tier(company, company_key=_company_key)
+    place = listings.normalize_location(city) if city else {}
+    hints = [h for h in ((city or "").split(",")[0].strip(), place.get("city")) if h]
+    return pay.expected(posting, tier=tier[1] if tier else None, track=track or "swe",
+                        read_from=read_from, strict=strict, prefer=hints)
+
+
+def _row(entry, backlog=False):
     """A rank entry -> the row state.create_batch stores. `company` is the listing's full upstream string;
-    report_applied gets exactly this, never a shortened display name."""
+    report_applied gets exactly this, never a shortened display name. `backlog` marks a row the sweep let
+    in from before the cutoff, so the tab can say why an old posting is in a batch of new ones."""
+    detail = {"score": entry["score"], "parts": entry["parts"], "flags": entry["flags"],
+              "resume_why": entry["resume_why"], "track": entry["track"], "posted": entry["posted"],
+              "pay": _pay(entry["company"], entry["track"], entry["city"])}
+    if backlog:
+        detail["backlog"] = True
     return {
         "listing_key": entry["key"], "variant_id": entry["variant_id"] or "",
         "company": entry["company"], "title": entry["title"], "city": entry["city"],
-        "url": entry["url"], "resume": entry["resume"],
-        "detail": {"score": entry["score"], "parts": entry["parts"], "flags": entry["flags"],
-                   "resume_why": entry["resume_why"], "track": entry["track"], "posted": entry["posted"]},
+        "url": entry["url"], "resume": entry["resume"], "detail": detail,
     }
 
 
@@ -301,6 +487,36 @@ def _with_overlaps(conn, rows):
     return out
 
 
+def _profile():
+    """The resume file (jobs-data/resume.json), or None. Cover letters and Workday skills both draw on it."""
+    return letter.load_profile(PROFILE_PATH)
+
+
+def _skills_for(row, text, read_from, profile):
+    """skills.recommend for one row; None when there is no resume file to take skills from."""
+    if profile is None:
+        return None
+    return skills.recommend(text, profile, row["resume"] or "SWE", read_from=read_from)
+
+
+def _view(conn, rows):
+    """The rows as the tab shows them: the stored row, its overlaps (_with_overlaps), and two things
+    worked out on every read instead of stored. `workday` says whether the application is on Workday.
+    And a Workday row whose posting has not been read yet gets the skills his resume gives on its own,
+    so there is a list to type from before any page is fetched."""
+    rows = _with_overlaps(conn, rows)
+    profile = False                     # False: not loaded yet. None: there is no file.
+    for r in rows:
+        r["workday"] = skills.is_workday(r["url"])
+        if r["workday"] and r["status"] == "shown" and not (r["detail"] or {}).get("skills"):
+            if profile is False:
+                profile = _profile()
+            got = _skills_for(r, "", None, profile)
+            if got is not None:
+                r["detail"] = dict(r["detail"] or {}, skills=got)
+    return rows
+
+
 def _carry(row):
     """An unreported row of the open batch, as it goes into the next one: untouched, apart from a note of
     which batch it came from, so the tab can say why it is at the top."""
@@ -321,15 +537,71 @@ def _verifier_name():
     return "llm" if env.get(KEY_NAME) else "none"
 
 
+def _waiting(conn, found_listings, exclusions, now=None):
+    """What a prepare would offer, best first -> (ordered, dropped, swept).
+
+    ordered  rank entries: every eligible new listing, and, while a backlog sweep is on, the eligible
+             listings from before the cutoff that score at or above its floor. Ranked as one list, so a
+             swept posting takes its place by score and not at the end.
+    dropped  the new candidates the filters removed, each with its reason. Backlog listings the filters
+             remove are not reported: there are thousands and nobody asked about them.
+    swept    the keys in `ordered` that came from the backlog.
+
+    prepare() and why_dropped() both go through here, so the search box cannot disagree with the batch.
+    """
+    match = dict(company_key=_company_key, role_match=_same_role, company_match=tracker.same_company)
+    ok, dropped = filters.check_all(state.new_since(conn, found_listings), exclusions, **match)
+    floor, swept = state.sweep_floor(conn), set()
+    if floor is not None:
+        # Score first, match exclusions second. Matching is the slow part (every listing against every
+        # application and exclusion) and the backlog is thousands of listings, nearly all of them below
+        # any floor worth setting; the metadata checks and the score are cheap. An exclusion can only
+        # remove a listing, never change what it scores, so the order of the two steps cannot change
+        # the result, only how long it takes: on the real feed, about one second this way round and
+        # about nine the other.
+        held = {x["key"]: x for x in state.backlog(conn, found_listings)}
+        by_tags, _ = filters.check_all(held.values(), (), company_key=_company_key)
+        above = [held[e["key"]] for e in rank.rank(by_tags, company_key=_company_key, now=now)
+                 if e["score"] >= floor]
+        old_ok, _ = filters.check_all(above, exclusions, **match)
+        swept = {v["key"] for v in old_ok}
+        ok = ok + old_ok
+    return rank.rank(ok, company_key=_company_key, now=now), dropped, swept
+
+
+def set_sweep(conn, floor):
+    """Turn the backlog sweep on (a score floor) or off (None or ""). -> {"sweep_floor": float | None}
+
+    Takes effect at the next prepare; the open batch is not touched. Raises ValueError for anything that
+    is not a finite number."""
+    if floor is None or (isinstance(floor, str) and not floor.strip()):
+        value = None
+    else:
+        try:
+            value = float(floor)
+        except (TypeError, ValueError):
+            raise ValueError("the backlog floor is a score, such as 8")
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError("the backlog floor is a score, such as 8")
+    state.set_sweep_floor(conn, value)
+    return {"sweep_floor": state.sweep_floor(conn)}
+
+
 def prepare(conn, n=20, fetch=True, now=None, opener=None):
     """Assemble the next batch.
 
     -> {"batch_id", "created", "rows", "carried", "added", "found", "requested", "short", "dropped",
-        "feed", "seed_age", "seed_imported", "seed_file", "seed_problem", "verifier", "cutoff"}
+        "feed", "seed_age", "seed_imported", "seed_file", "seed_problem", "verifier", "cutoff",
+        "sweep_floor", "swept", "sweep_left"}
 
     rows      every row of the current batch, with status, in position order
     carried   how many came over unreported from the previous batch (they are first, in their old order)
-    found     eligible new postings found this time; added is how many of them fit under n
+    found     eligible postings found this time: the new ones, plus the backlog ones a sweep lets in;
+              added is how many of them fit under n
+    sweep_floor  the backlog sweep's floor, None when no sweep is on
+    swept     how many of `added` came from the backlog
+    sweep_left   backlog postings at or above the floor that did not fit in this batch; 0 means the
+                 sweep has nothing more to give
     short     fewer rows than requested. Not an error and never padded.
     dropped   the candidates the filters removed, each with its reason
     created   False when there was nothing new to add: the open batch (if any) is returned as it stands,
@@ -345,11 +617,8 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
     found_listings, feed = _load_listings(fetch, opener)
     state.sync_seen(conn, found_listings, now=now)
 
-    exclusions = state.exclusion_union(conn, applications=_applications())
-    candidates = state.new_since(conn, found_listings)
-    ok, dropped = filters.check_all(candidates, exclusions, company_key=_company_key,
-                                    role_match=_same_role, company_match=tracker.same_company)
-    ordered = rank.rank(ok, company_key=_company_key, now=now)
+    exclusions = _exclusions(conn)
+    ordered, dropped, swept_keys = _waiting(conn, found_listings, exclusions, now=now)
 
     current = state.open_batch(conn)
     carried = _unreported(conn, current)
@@ -357,7 +626,7 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
 
     created = False
     if fresh:
-        rows = [_carry(r) for r in carried] + [_row(e) for e in fresh]
+        rows = [_carry(r) for r in carried] + [_row(e, backlog=e["key"] in swept_keys) for e in fresh]
         bid = state.create_batch(conn, rows, requested=n, now=now)
         if carried:
             # Only now does the old batch let go of them; done second so a crash in between duplicates
@@ -367,11 +636,15 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
     else:
         bid = current["id"] if current else None
 
-    out_rows = _with_overlaps(conn, state.batch_rows(conn, bid)) if bid is not None else []
+    out_rows = _view(conn, state.batch_rows(conn, bid)) if bid is not None else []
     live = [r for r in out_rows if r["status"] == "shown"]
+    floor = state.sweep_floor(conn)
+    swept = sum(1 for e in fresh if e["key"] in swept_keys)
+    sweep_left = len(swept_keys) - swept
     state.save_summary(conn, {"at": now, "requested": n, "found": len(ordered), "added": len(fresh),
                               "carried": len(carried) if created else 0, "created": created,
-                              "feed_error": feed["error"]})
+                              "feed_error": feed["error"], "sweep_floor": floor, "swept": swept,
+                              "sweep_left": sweep_left})
     seed, imported, have_file, problem = _seed_status(conn, now)
     return {
         "batch_id": bid, "created": created, "rows": out_rows,
@@ -381,6 +654,7 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
                      "text": d["reasons"][0]["text"]} for d in dropped],
         "feed": feed, "seed_age": seed, "seed_imported": imported, "seed_file": have_file,
         "seed_problem": problem, "verifier": _verifier_name(), "cutoff": state.watermark(conn),
+        "sweep_floor": floor, "swept": swept, "sweep_left": sweep_left,
     }
 
 
@@ -409,7 +683,7 @@ def _empty_status(now):
             "letter_doc": letter_doc_path(),
             "seed_problem": _seed_problem(os.path.exists(SEED_PATH), False, False, None),
             "verifier": _verifier_name(), "key_name": KEY_NAME, "cutoff": None,
-            "cutoff_date": DEFAULT_CUTOFF}
+            "cutoff_date": DEFAULT_CUTOFF, "sweep_floor": None, "bans": []}
 
 
 def status(now=None):
@@ -418,16 +692,16 @@ def status(now=None):
 
     -> {"ready", "batch_id", "rows", "unreported", "last_batch", "last_prepare", "feed", "seed_age",
         "seed_stale", "seed_imported", "seed_file", "seed_problem", "verifier", "key_name", "cutoff",
-        "cutoff_date"}
+        "cutoff_date", "sweep_floor", "bans"}
     """
     now = int(now if now is not None else time.time())
     if not os.path.exists(DB_PATH):
-        return _empty_status(now)
+        return dict(_empty_status(now), bans=bans(None))
     conn = connect()
     try:
         out = _empty_status(now)
         b = state.open_batch(conn)
-        rows = _with_overlaps(conn, state.batch_rows(conn, b["id"])) if b else []
+        rows = _view(conn, state.batch_rows(conn, b["id"])) if b else []
         last = state.last_batch(conn)
         seed, imported, have_file, problem = _seed_status(conn, now)
         cutoff = state.watermark(conn)
@@ -438,7 +712,8 @@ def status(now=None):
                          "closed_at": last["closed_at"]} if last else None),
             last_prepare=state.load_summary(conn), seed_age=seed,
             seed_stale=bool(seed and seed["days"] > SEED_STALE_DAYS),
-            seed_imported=imported, seed_file=have_file, seed_problem=problem, cutoff=cutoff or None)
+            seed_imported=imported, seed_file=have_file, seed_problem=problem, cutoff=cutoff or None,
+            sweep_floor=state.sweep_floor(conn), bans=bans(conn))
         if cutoff:
             out["cutoff_date"] = datetime.datetime.fromtimestamp(
                 cutoff, datetime.timezone.utc).date().isoformat()
@@ -464,7 +739,7 @@ def open_batch(conn):
     b = state.open_batch(conn)
     if b is None:
         return None
-    rows = _with_overlaps(conn, state.batch_rows(conn, b["id"]))
+    rows = _view(conn, state.batch_rows(conn, b["id"]))
     return {"batch_id": b["id"], "rows": rows,
             "unreported": [r["position"] for r in rows if r["status"] == "shown"]}
 
@@ -537,6 +812,185 @@ def close_batch(conn):
 
 
 # ----------------------------------------------------------------------------
+# reading the postings: pay, the work-authorization line, Workday skills
+# ----------------------------------------------------------------------------
+
+def _stance_record(page):
+    """What a fetched posting page says about work authorization, as it is kept on a row under
+    "workauth": {"kind", "text", "read"}. kind is None when the page closes the role to nobody; read is
+    "page", or "unreadable" for a page that could not be read."""
+    readable = bool(page.get("readable"))
+    found = workauth.restriction(page.get("text") or "") if readable else None
+    return {"kind": found["kind"] if found else None, "text": found["text"] if found else "",
+            "read": "page" if readable else "unreadable"}
+
+
+def _keep_page(conn, batch_id, row, page, profile):
+    """Store on a row what a fetched posting page says beside its pay: the sentence, if there is one,
+    that closes the role to someone who needs work authorization, and for a Workday application the
+    skills to type into its form. An unreadable page is recorded as unreadable, so it is tried again,
+    but it never replaces what an earlier fetch of the same posting did read."""
+    readable = bool(page.get("readable"))
+    text = (page.get("text") or "") if readable else ""
+    read_from = "page" if readable else "unreadable"
+    had = row["detail"] or {}
+
+    def keep(name, value):
+        if readable or (had.get(name) or {}).get("read") != "page":
+            state.set_row_detail(conn, batch_id, row["position"], name, value)
+
+    keep("workauth", _stance_record(page))
+    if skills.is_workday(row["url"]):
+        got = _skills_for(row, text, read_from, profile)
+        if got is not None:
+            keep("skills", got)
+
+
+def _unread(row, profile):
+    """True when an open row's page still has something to give beside pay: nobody has read its
+    work-authorization line (not this module by pattern, not a verifier), or it is a Workday row whose
+    skills have not been set against the posting. Without a resume file there are no skills to set."""
+    d = row["detail"] or {}
+    if not row["url"]:
+        return False
+    if (d.get("workauth") or {}).get("read") != "page" and not (d.get("verdict") or {}).get("readable"):
+        return True
+    return (profile is not None and skills.is_workday(row["url"])
+            and (d.get("skills") or {}).get("read") != "page")
+
+
+def read_postings(conn, fetch=None, progress=None):
+    """Read each open row's posting once and keep what it says: the pay, the work-authorization line,
+    and for a Workday row the skills to enter.
+
+    -> {"rows", "posting", "estimate", "fetched", "unreadable"}
+
+    rows        open rows looked at
+    posting     how many now show the posting's pay figure
+    estimate    how many show our estimate: the posting gave no figure, or one that does not hold up
+    fetched     pages fetched by this call
+    unreadable  of those, how many could not be read; they keep what they had and are tried again next
+                time
+
+    Pay is settled in this order, stopping at the first that gives a figure that holds up: the figure
+    the row already has from the posting; the pay line of its verdict, if he has had it verified; the
+    posting page, fetched here and read by pattern. A page that was read and had nothing usable is not
+    fetched again for pay.
+
+    A page is fetched when the row's pay still needs it, or when it has not been read yet for the other
+    two things (_unread). One fetch serves all three. No key is used and no model is called.
+
+    `fetch(url)` -> a verify.page_text result; injectable for tests. `progress(done, total)` is called as
+    each page comes back. Pages are fetched a few at a time on threads; the database is only touched from
+    the caller's thread.
+    """
+    out = {"rows": 0, "posting": 0, "estimate": 0, "fetched": 0, "unreadable": 0}
+    b = state.open_batch(conn)
+    if b is None:
+        return out
+    fetch = fetch or (lambda url: verify.page_text(url, timeout=PAY_FETCH_TIMEOUT))
+    profile = _profile()
+
+    def settle(row, got):
+        state.set_row_detail(conn, b["id"], row["position"], "pay", got)
+        out[got["source"]] += 1
+
+    todo = []                                      # (row, whether its pay is waiting on the page)
+    for r in _unreported(conn, b):
+        out["rows"] += 1
+        d = r["detail"] or {}
+        have = d.get("pay") or {}
+        wants_pay = False
+        if have.get("source") == "posting":
+            out["posting"] += 1
+        else:
+            line = (d.get("verdict") or {}).get("pay")
+            got = _pay(r["company"], d.get("track"), r["city"], line, "verifier", strict=False) if line else None
+            if got and got["source"] == "posting":
+                settle(r, got)
+            elif have.get("read") == "page" or not r["url"]:
+                if have:
+                    out["estimate"] += 1
+                else:                              # a row from before rows carried pay, with no link
+                    settle(r, _pay(r["company"], d.get("track"), r["city"]))
+            else:
+                wants_pay = True
+        if wants_pay or _unread(r, profile):
+            todo.append((r, wants_pay))
+    if not todo:
+        return out
+
+    def one(row, wants_pay):
+        try:
+            return row, wants_pay, fetch(row["url"])
+        except Exception as e:                     # noqa: BLE001 - one bad page must not cost the rest
+            return row, wants_pay, {"readable": False, "text": "", "error": "%s: %s" % (type(e).__name__, e)}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(PAY_WORKERS, len(todo))) as pool:
+        for fut in concurrent.futures.as_completed([pool.submit(one, r, w) for r, w in todo]):
+            row, wants_pay, page = fut.result()
+            track = (row["detail"] or {}).get("track")
+            readable = bool(page.get("readable"))
+            out["fetched"] += 1
+            if not readable:
+                out["unreadable"] += 1
+            if wants_pay:
+                settle(row, _pay(row["company"], track, row["city"], page.get("text") if readable else None,
+                                 "page" if readable else "unreadable"))
+            _keep_page(conn, b["id"], row, page, profile)
+            if progress:
+                progress(out["fetched"], len(todo))
+    return out
+
+
+# The name it had while pay was all it read. The pay tests, and anything written against them, use it.
+read_pay = read_postings
+
+
+def read_applied(conn, fetch=None, progress=None):
+    """Read, once, the posting behind each application reported from this tab whose work-authorization
+    line nobody has looked for: rows he applied to before read_postings kept that line, and never had
+    verified.
+
+    -> {"rows", "fetched", "unreadable"}
+       rows        applied rows that needed it, all of which are fetched by this call
+       unreadable  of those, how many could not be read
+
+    A rejection can only be held against a posting whose words are known (_row_stance), and for these
+    rows they are not. Each is asked a single time whatever comes back: a posting applied to weeks ago
+    that cannot be read now has usually been taken down, and asking at every Prepare would not bring it
+    back. No key is used and no model is called. `fetch` and `progress` are as in read_postings.
+    """
+    def asked(detail):
+        d = detail or {}
+        return bool((d.get("workauth") or {}).get("read")) or bool((d.get("verdict") or {}).get("readable"))
+
+    todo = [r for r in state.applied_rows(conn) if r["url"] and not asked(r["detail"])]
+    out = {"rows": len(todo), "fetched": 0, "unreadable": 0}
+    if not todo:
+        return out
+    fetch = fetch or (lambda url: verify.page_text(url, timeout=PAY_FETCH_TIMEOUT))
+
+    def one(row):
+        try:
+            return row, fetch(row["url"])
+        except Exception as e:                     # noqa: BLE001 - one bad page must not cost the rest
+            return row, {"readable": False, "text": "", "error": "%s: %s" % (type(e).__name__, e)}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(PAY_WORKERS, len(todo))) as pool:
+        for fut in concurrent.futures.as_completed([pool.submit(one, r) for r in todo]):
+            row, page = fut.result()
+            record = _stance_record(page)
+            state.set_row_detail(conn, row["batch_id"], row["position"], "workauth", record)
+            out["fetched"] += 1
+            if record["read"] != "page":
+                out["unreadable"] += 1
+            if progress:
+                progress(out["fetched"], len(todo))
+    return out
+
+
+# ----------------------------------------------------------------------------
 # lazy verification
 # ----------------------------------------------------------------------------
 
@@ -556,15 +1010,50 @@ def verify_row(conn, position, fetch=None, transport=None):
         v.update(summary="Not verified: no %s in .env." % KEY_NAME, page_hash=None, cached=False,
                  readable=None, error=None)
     else:
+        seen = []                       # the page the verifier is given, to read the rest off it below
+
+        def fetch_and_keep(url):
+            seen.append((fetch or verify.page_text)(url))
+            return seen[-1]
+
         verifier = verify.LLMVerifier(key, transport=transport)
         v = verify.verify(
             {"url": row["url"], "company": row["company"], "title": row["title"], "city": row["city"]},
             verifier,
             lambda h, name: state.get_verdict(conn, h, name),
             lambda h, name, verdict, url: state.put_verdict(conn, h, name, verdict, url=url),
-            fetch=fetch)
+            fetch=fetch_and_keep)
+        if seen:
+            _keep_page(conn, b["id"], row, seen[-1], _profile())
     state.set_row_detail(conn, b["id"], row["position"], "verdict", v)
+    if v.get("pay"):
+        # The verifier read the whole posting, so its figure replaces one found by pattern or estimated.
+        got = _pay(row["company"], (row["detail"] or {}).get("track"), row["city"], v["pay"], "verifier",
+                   strict=False)
+        if got["source"] == "posting":
+            state.set_row_detail(conn, b["id"], row["position"], "pay", got)
     return v
+
+
+def skills_row(conn, position, fetch=None):
+    """Read one Workday row's posting for the skills to enter, when he opens the row and the list has
+    not been set against the posting yet. -> the skills dict now on the row (see skills.recommend).
+
+    One page fetch, no key, no model. What else the page says is kept too, exactly as read_postings
+    keeps it. `fetch` is injectable for tests."""
+    b = _require_open(conn)
+    row = next((r for r in state.batch_rows(conn, b["id"]) if r["position"] == int(position)), None)
+    if row is None:
+        raise ValueError("no position %s in this batch" % position)
+    if not skills.is_workday(row["url"]):
+        raise ValueError("row %s is not a Workday application" % position)
+    profile = _profile()
+    if profile is None:
+        raise ValueError("no jobs-data/%s, so there are no skills to take from your resume"
+                         % letter.PROFILE_NAME)
+    _keep_page(conn, b["id"], row, (fetch or verify.page_text)(row["url"]), profile)
+    row = next(r for r in state.batch_rows(conn, b["id"]) if r["position"] == int(position))
+    return row["detail"]["skills"]
 
 
 # ----------------------------------------------------------------------------
@@ -654,15 +1143,13 @@ def why_dropped(conn, company):
         return [{"company": q, "title": "", "status": "not_in_feed", "reasons": [],
                  "text": "No live posting for %s in the feed." % q}]
 
-    exclusions = state.exclusion_union(conn, applications=_applications())
+    exclusions = _exclusions(conn)
     history = {}
     for h in state.shown_history(conn, [x["key"] for x in mine]):
         history[h["listing_key"]] = h            # the latest showing wins
     cutoff = state.watermark(conn)
-    waiting = rank.rank(
-        filters.check_all(state.new_since(conn, all_listings), exclusions, company_key=_company_key,
-                          role_match=_same_role, company_match=tracker.same_company)[0],
-        company_key=_company_key)
+    floor = state.sweep_floor(conn)
+    waiting, _, swept_keys = _waiting(conn, all_listings, exclusions)
     place = {e["key"]: i for i, e in enumerate(waiting, 1)}
 
     out = []
@@ -685,10 +1172,17 @@ def why_dropped(conn, company):
         else:
             seen = state.first_seen(conn, x["ids"])
             newest = max(seen.values()) if seen else 0
-            if newest <= cutoff:
+            if x["key"] in swept_keys:
+                item.update(status="waiting",
+                            text="From before the cutoff, let in by the backlog sweep: number %d of %d "
+                                 "waiting." % (place[x["key"]], len(waiting)))
+            elif newest <= cutoff:
                 day = datetime.datetime.fromtimestamp(cutoff, datetime.timezone.utc).date().isoformat()
-                item.update(status="backlog",
-                            text="Posted on or before %s, the date you had screened up to." % day)
+                text = "Posted on or before %s, the date you had screened up to." % day
+                if floor is not None:
+                    points = rank.score(v, company_key=_company_key)["score"]
+                    text += " It scores %g, below the backlog sweep's floor of %g." % (points, floor)
+                item.update(status="backlog", text=text)
             else:
                 item.update(status="waiting",
                             text="Eligible and not shown yet: number %d of %d waiting."

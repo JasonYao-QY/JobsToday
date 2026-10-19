@@ -257,9 +257,12 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; background: var
 .editgrid label { font-size: 11px; color: var(--text2); display: flex; flex-direction: column; gap: 3px; }
 .editgrid .field { background: var(--card); }
 .editgrid .wide { grid-column: 1 / -1; }
+.editgrid .wide3 { grid-column: 1 / 4; }
+.flag.ban { color: var(--red); background: var(--red-soft); }
+.banwhy { font-size: 12.5px; color: var(--text2); margin: -4px 0 12px; overflow-wrap: anywhere; }
 .editbar { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
 .editbar .spacer { flex: 1; }
-@media (max-width: 900px) { .editgrid { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 900px) { .editgrid { grid-template-columns: 1fr 1fr; } .editgrid .wide3 { grid-column: 1 / -1; } }
 
 /* jobs */
 .jnum { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text2); }
@@ -280,7 +283,9 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; background: var
 .jobs .row .btn { flex: none; }
 .jobs .row .acts { margin: 0; }
 .jst-applied, .jst-ok { color: var(--green); background: var(--green-soft); }
-.jst-carried { color: var(--blue); background: var(--blue-soft); }
+.jst-carried, .jst-backlog { color: var(--blue); background: var(--blue-soft); }
+.jpay { color: var(--text); font-variant-numeric: tabular-nums; }
+.jpay.est { color: var(--text3); font-style: italic; }
 .jst-skipped, .jst-unknown { color: var(--text2); background: var(--gray-soft); }
 .jst-no { color: var(--red); background: var(--red-soft); }
 .jsect { font-size: 11px; font-weight: 600; color: var(--text3); text-transform: uppercase; letter-spacing: .04em; margin: 10px 0 4px; }
@@ -291,6 +296,13 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; background: var
 .jparts .ev { display: block; padding: 0; color: var(--text3); font-size: 12px; }
 .jparts .ev:hover { background: none; }
 .jlink { font-size: 12px; color: var(--text3); overflow-wrap: anywhere; margin-top: 10px; }
+.jskills { display: flex; flex-wrap: wrap; gap: 5px; margin: 2px 0 6px; }
+.jskill { border: 0; border-radius: 6px; padding: 3px 9px; font-size: 12.5px; background: var(--card); color: var(--text2); cursor: pointer; }
+.jskill:hover { background: var(--sel); }
+.jskill.hit { color: var(--accent); font-weight: 600; }
+.jskill.other { font-style: italic; }
+.jquote { color: var(--text3); }
+.jwhy .btn { flex: none; align-self: center; }
 .jwhy .st { font-size: 11px; font-weight: 600; width: 74px; flex: none; color: var(--text2); padding-top: 1px; }
 
 .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(20px); opacity: 0; transition: .2s; background: rgba(40,40,42,.94); color: #fff; padding: 8px 14px; border-radius: 9px; font-size: 12.5px; max-width: 70vw; pointer-events: none; box-shadow: 0 6px 24px rgba(0,0,0,.2); }

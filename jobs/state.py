@@ -19,6 +19,14 @@ history, so it takes first_seen from the upstream post date instead of
 "now": otherwise every months-old posting would look new on day one, which
 is exactly how the first top-20 attempt filled itself with June and August
 postings he had already screened.
+
+The cutoff was set on the belief that everything before it had been
+screened, and that turned out to be true of about a hundred postings out
+of several hundred. So there is one way back in: a backlog sweep, which is
+a score floor kept in `meta`. While it is set, batch.py also offers the
+listings backlog() returns that rank at or above the floor. Nothing else
+changes: the cutoff stays where it is, and a swept listing is retired by
+being shown like any other, which is what makes the sweep end by itself.
 """
 
 import contextlib
@@ -32,11 +40,15 @@ __all__ = [
     "open_db",
     "sync_seen",
     "new_since",
+    "backlog",
+    "sweep_floor",
+    "set_sweep_floor",
     "watermark",
     "set_watermark",
     "create_batch",
     "last_batch",
     "batch_rows",
+    "applied_rows",
     "open_batch",
     "save_summary",
     "load_summary",
@@ -280,6 +292,37 @@ def new_since(conn, listings, since=None):
     return [x for x in listings if x["key"] in fresh and x["key"] not in shown]
 
 
+def backlog(conn, listings):
+    """The listings the cutoff holds back: every variant first seen at or
+    before the watermark, and never shown in any batch. Together with
+    new_since() this covers every listing not yet shown, with no overlap.
+    Order kept. Empty when no watermark is set, because then nothing is
+    held back."""
+    since = watermark(conn)
+    shown = shown_keys(conn)
+    fresh = {r["listing_key"] for r in conn.execute(
+        "SELECT DISTINCT listing_key FROM variants WHERE first_seen > ?", (since,))}
+    return [x for x in listings if x["key"] not in fresh and x["key"] not in shown]
+
+
+def sweep_floor(conn):
+    """The backlog sweep's score floor, or None when no sweep is on."""
+    raw = _meta_get(conn, "sweep_floor")
+    try:
+        return float(raw) if raw not in (None, "") else None
+    except ValueError:
+        return None
+
+
+def set_sweep_floor(conn, floor):
+    """Turn the backlog sweep on (a number) or off (None)."""
+    with _tx(conn):
+        if floor is None:
+            conn.execute("DELETE FROM meta WHERE k='sweep_floor'")
+        else:
+            _meta_set(conn, "sweep_floor", float(floor))
+
+
 def shown_keys(conn):
     return {r["listing_key"] for r in conn.execute("SELECT DISTINCT listing_key FROM shown")}
 
@@ -320,6 +363,17 @@ def last_batch(conn):
 def batch_rows(conn, batch_id):
     out = []
     for r in conn.execute("SELECT * FROM shown WHERE batch_id=? ORDER BY position", (batch_id,)):
+        d = dict(r)
+        d["detail"] = json.loads(d["detail"]) if d["detail"] else None
+        out.append(d)
+    return out
+
+
+def applied_rows(conn):
+    """Every row he reported applying to, in any batch, oldest first. Same shape as batch_rows. This is
+    the one place a tracker record (app_id) and the posting it went to (url, detail) are tied together."""
+    out = []
+    for r in conn.execute("SELECT * FROM shown WHERE status='applied' ORDER BY batch_id, position"):
         d = dict(r)
         d["detail"] = json.loads(d["detail"]) if d["detail"] else None
         out.append(d)

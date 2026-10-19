@@ -31,6 +31,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import env
+
 __all__ = [
     "CHECKS",
     "Verifier",
@@ -56,16 +58,23 @@ MIN_TEXT = 400
 # --------------------------------------------------------------------------
 # fetching
 
+# The locale segment is optional, and the feed has it in both cases ("en-US", "en-us").
+_LOCALE = r"(?:[a-z]{2}-[A-Za-z]{2}/)?"
 _WORKDAY = re.compile(
     r"^https://(?P<host>(?P<tenant>[\w-]+)\.wd\d+\.myworkdayjobs\.com)/"
-    r"(?:[a-z]{2}-[A-Z]{2}/)?(?P<site>[^/?#]+)/(?P<rest>job/[^?#]+)")
+    + _LOCALE + r"(?P<site>[^/?#]+)/(?P<rest>job/[^?#]+)")
+# The same kind of site on Workday's shared host, where the tenant is in the path:
+# wd3.myworkdaysite.com/recruiting/<tenant>/<site>/job/...
+_WORKDAY_SITE = re.compile(
+    r"^https://(?P<host>wd\d+\.myworkdaysite\.com)/" + _LOCALE
+    + r"recruiting/(?P<tenant>[^/?#]+)/(?P<site>[^/?#]+)/(?P<rest>job/[^?#]+)")
 
 
 def page_url(url):
     """(fetch_url, kind). Workday postings are rendered by JavaScript;
     their public JSON endpoint carries the same description, so fetch that.
     Everything else is fetched as HTML."""
-    m = _WORKDAY.match(url or "")
+    m = _WORKDAY.match(url or "") or _WORKDAY_SITE.match(url or "")
     if m:
         return ("https://%s/wday/cxs/%s/%s/%s" % (
             m.group("host"), m.group("tenant"), m.group("site"), m.group("rest")),
@@ -214,7 +223,7 @@ Answer only from the posting text. Quote short evidence. If the text does not
 say, the answer is null, not a guess.
 
 The candidate:
-- Master's student, graduating May 2028.
+- {candidate}.
 - On an F-1 visa: needs CPT/OPT; cannot accept roles requiring US citizenship,
   permanent residency, a security clearance, or "no sponsorship now or in future".
 - Wants a Summer 2027 internship in the United States. Not a January, spring,
@@ -224,7 +233,7 @@ Return one JSON object and nothing else:
 {"checks": {
    "term":           {"ok": true|false|null, "evidence": "..."},
    "degree":         {"ok": ..., "evidence": "..."},   // Master's students eligible?
-   "graduation":     {"ok": ..., "evidence": "..."},   // window includes Dec 2027?
+   "graduation":     {"ok": ..., "evidence": "..."},   // window includes his graduation?
    "class_standing": {"ok": ..., "evidence": "..."},   // no freshman/sophomore/junior/undergrad-only/early-career gate?
    "sponsorship":    {"ok": ..., "evidence": "..."},   // F-1 CPT/OPT acceptable?
    "citizenship":    {"ok": ..., "evidence": "..."},   // no citizenship/GC requirement?
@@ -254,6 +263,17 @@ def api_error(e):
         msg = body[:300]
     return "HTTP %s%s" % (getattr(e, "code", "?"), ": " + msg if msg else "")
 
+
+
+def candidate():
+    """His degree, school and graduation for the prompt, from TODAY_CANDIDATE in .env: his own facts stay out
+    of the source. Without it the verifier knows only that he is a master's student, and graduation windows
+    come back unknown."""
+    return env.get("TODAY_CANDIDATE", "").strip().rstrip(".") or "Master's student (graduation date not given)"
+
+
+def system_prompt():
+    return _SYSTEM.replace("{candidate}", candidate())
 
 
 class LLMVerifier(Verifier):
@@ -288,7 +308,7 @@ class LLMVerifier(Verifier):
         user = "Company: %s\nRole: %s\nListed cities: %s\n\nPosting text:\n%s" % (
             entry.get("company"), entry.get("title"),
             entry.get("city") or "", (text or "")[:self.max_chars])
-        payload = {"model": self.model, "max_tokens": 900, "system": _SYSTEM,
+        payload = {"model": self.model, "max_tokens": 900, "system": system_prompt(),
                    "messages": [{"role": "user", "content": user}]}
         try:
             resp = self._transport(payload)

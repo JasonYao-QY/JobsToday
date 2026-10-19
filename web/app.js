@@ -38,9 +38,9 @@ async function call(name, ...args) {
   } catch (e) { toast(String(e), true); return null; }
 }
 let toastT;
-function toast(msg, err) {
+function toast(msg, err, ms) {
   const t = $("toast"); t.textContent = msg; t.className = "toast show" + (err ? " error" : "");
-  clearTimeout(toastT); toastT = setTimeout(() => (t.className = "toast" + (err ? " error" : "")), err ? 4200 : 2200);
+  clearTimeout(toastT); toastT = setTimeout(() => (t.className = "toast" + (err ? " error" : "")), ms || (err ? 4200 : 2200));
 }
 
 /* ---------- dates ---------- */
@@ -288,6 +288,7 @@ const A_FILTERS = [
   ["rejected", "Rejected", (a) => a.status === "rejected"],
   ["closed", "Withdrawn / closed", (a) => a.status === "withdrawn" || a.status === "closed"],
   ["check", "Check match", (a) => a.uncertain],
+  ["visa", "Visa / citizenship", (a) => !!a.block],
 ];
 S.aFilter = "all"; S.aOpen = null;
 
@@ -338,7 +339,7 @@ function renderApps() {
   const chips = $("aChips"); chips.replaceChildren();
   for (const [k, label, fn] of A_FILTERS) {
     const n = r.apps.filter(fn).length;
-    if (k === "check" && !n) continue;
+    if ((k === "check" || k === "visa") && !n) continue;
     chips.append(h("button", { class: S.aFilter === k ? "on" : "", onclick: () => { S.aFilter = k; renderApps(); } }, label, h("span", { class: "n" }, n)));
   }
   // list
@@ -375,6 +376,7 @@ function appRow(a) {
     h("div", { class: "main-col" }, h("div", { class: "co selectable" }, a.company),
       h("div", { class: "role selectable" + (a.role ? "" : " none") }, a.role || "role not named in the email")),
     a.uncertain ? h("span", { class: "flag", title: "An email here was matched by guess. Open to check it." }, "check") : null,
+    a.block ? h("span", { class: "flag ban", title: "This company is on the do-not-apply list: " + a.block.why + ". Open to see why, or to lift it." }, "do not apply") : null,
     !a.confirmed ? h("span", { class: "flag", style: "color:var(--text2);background:var(--gray-soft)", title: "No confirmation email found; created from a later email" }, "no confirmation") : null,
     stagePill(a),
     h("div", { class: "when" }, h("div", {}, when1), when2 ? h("div", { class: "sub" }, when2) : null));
@@ -406,8 +408,15 @@ function appDetail(a) {
     ...r.statuses.map(([k, l]) => h("option", { value: k }, l)));
   status.value = a.status_manual ? a.status : "";
   const note = h("input", { class: "field", value: a.note, placeholder: "Note (recruiter name, referral, anything)" });
+  // Whether a rejection was over a visa or citizenship is worked out in tracker.py (work_auth_block), from
+  // the mail and from the posting. This only overrides the answer: Yes bans the company, No lifts a ban.
+  const visa = h("select", { class: "field", title: "Was this a rejection over a visa, citizenship or a clearance? Yes puts the company on the do-not-apply list; No takes it off." },
+    h("option", { value: "" }, "Auto"), h("option", { value: "yes" }, "Yes: do not apply again"), h("option", { value: "no" }, "No"));
+  visa.value = a.work_auth_manual || "";
+  const why = a.block ? h("div", { class: "banwhy selectable" },
+    h("b", {}, "On the do-not-apply list: "), a.block.why + "." + (a.block.text ? " “" + a.block.text + "”" : "")) : null;
   const save = async () => {
-    if (await call("app_update", a.id, { company: co.value, role: role.value, stage: stage.value, status: status.value, note: note.value })) { toast("Saved"); loadApps(); refresh(true); }
+    if (await call("app_update", a.id, { company: co.value, role: role.value, stage: stage.value, status: status.value, note: note.value, work_auth: visa.value })) { toast("Saved"); loadApps(); refresh(true); }
   };
   let merge = null;
   if (same.length) {
@@ -417,10 +426,10 @@ function appDetail(a) {
     merge = sel;
   }
   return h("div", { class: "detail", onclick: (e) => e.stopPropagation(), onkeydown: (e) => { if (e.key === "Enter" && e.target.tagName === "INPUT") save(); if (e.key === "Escape") { S.aOpen = null; renderApps(); } } },
-    tl,
+    tl, why,
     h("div", { class: "editgrid" },
       h("label", {}, "Company", co), h("label", {}, "Role", role), h("label", {}, "Stage", stage), h("label", {}, "Status", status),
-      h("label", { class: "wide" }, "Note", note)),
+      h("label", { class: "wide3" }, "Note", note), h("label", {}, "Visa rejection", visa)),
     h("div", { class: "editbar" }, merge, h("div", { class: "spacer" }),
       confirmBtn("Delete", "btn danger", async () => { if (await call("app_delete", a.id)) { S.aOpen = null; toast("Deleted (it won't come back on rescans)"); loadApps(); refresh(true); } }),
       h("button", { class: "btn primary", onclick: save }, "Save")));
@@ -429,7 +438,7 @@ function appDetail(a) {
 /* ---------- jobs ---------- */
 // Presentation only. What is eligible, the order, what carries over and what counts are decided in jobs/;
 // this tab shows the stored batch and sends back "applied through N", skips and one-row verify requests.
-S.jobs = null; S.jOpen = null; S.jBusy = ""; S.jReport = "";
+S.jobs = null; S.jOpen = null; S.jBusy = ""; S.jReport = ""; S.jFloorP = null;
 
 async function loadJobs() {
   const r = await call("jobs_state");
@@ -454,7 +463,17 @@ function jobFacts(j) {
     out.push(["", plural(open, "row") + " not yet reported. Report how far you got, or skip what you passed on; the rest carries over to the top of the next batch."]);
   }
   if (lp && lp.created && lp.found < lp.requested)
-    out.push(["", "Asked for " + lp.requested + ", found " + plural(lp.found, "new eligible posting") + (lp.carried ? " (plus " + lp.carried + " carried over)" : "") + "."]);
+    out.push(["", "Asked for " + lp.requested + ", found " + plural(lp.found, lp.swept ? "eligible posting" : "new eligible posting") + (lp.swept ? " (" + lp.swept + " from the backlog)" : "") + (lp.carried ? " (plus " + lp.carried + " carried over)" : "") + "."]);
+  // The backlog sweep. What it lets in and how much is left are decided in jobs/batch.py; the count is
+  // from the last Prepare, so it is only shown when that Prepare ran with the floor that is set now.
+  if (j.sweep_floor != null) {
+    const known = lp && lp.sweep_floor === j.sweep_floor;
+    out.push(["", "Backlog sweep on: postings from on or before " + j.cutoff_date + " that score " + j.sweep_floor + " or higher are offered too."
+      + (!known ? " Prepare to pull them in."
+        : lp.sweep_left ? " " + plural(lp.sweep_left, "more is", "more are") + " waiting."
+        : lp.swept ? " This batch has the last of them."
+        : " Nothing is left at that score; lower it or clear the field.")]);
+  }
   if (j.rows.length && j.verifier === "none")
     out.push(["warn", "Unverified: no " + j.key_name + " in .env, so eligibility comes from the feed's tags only. Read each posting for sponsorship, citizenship and class standing."]);
   if (lp && lp.feed_error) {
@@ -498,7 +517,9 @@ function jobRow(r) {
       live && j.verifier === "llm" ? h("button", { class: "ibtn", title: "Read the posting and check it against your eligibility", onclick: (e) => { e.stopPropagation(); verifyJob(r.position); } }, d.verdict ? "Verify again" : "Verify") : null,
       live ? confirmBtn("Skip", "ibtn del", async () => { if (await call("jobs_skip", [r.position])) { toast("Skipped " + r.company); loadJobs(); refresh(true); } }) : null),
     (r.same_company || []).length ? h("span", { class: "flag", title: r.same_company.map((x) => x.text).join(" ") }, "other role here") : null,
+    d.pay ? h("span", { class: "chip jpay" + (d.pay.source === "estimate" ? " est" : ""), title: d.pay.note }, d.pay.text) : null,
     r.resume ? h("span", { class: "chip", title: "Recommended resume" + (d.resume_why ? ": " + d.resume_why : "") }, r.resume) : null,
+    d.backlog ? h("span", { class: "stage jst-backlog", title: "Posted before your cutoff; the backlog sweep let it in on its score" }, "Backlog") : null,
     verdictPill(d.verdict), state,
     live && r.url ? h("button", { class: "btn primary", title: r.url, onclick: (e) => { e.stopPropagation(); call("open_url", r.url); } }, "Apply") : null);
 }
@@ -509,9 +530,13 @@ function jobDetail(r) {
   for (const p of d.parts || []) score.append(h("span", { class: "pts" }, (p.points > 0 ? "+" : "") + p.points), h("span", { class: "selectable" }, p.text));
   score.append(h("span", { class: "pts tot" }, d.score), h("span", { class: "tot" }, "Score"));
   const kids = [h("div", { class: "jsect" }, "Why it ranked here"), score];
+  // Which number this is (the posting's or ours) and why is decided in jobs/pay.py; the note says it.
+  if (d.pay) kids.push(h("div", { class: "jsect" }, "Expected pay"), h("div", { class: "selectable" }, d.pay.text + "  ·  " + d.pay.note));
   if (d.resume_why) kids.push(h("div", { class: "jsect" }, "Resume"), h("div", { class: "selectable" }, r.resume + ": " + d.resume_why + "."));
   const flags = (d.flags || []).filter((f) => f.text).map((f) => f.text);
   for (const x of r.same_company || []) flags.push(x.text);
+  // Read off the posting page by jobs/batch.py. A rejection from a company whose posting says this bans it.
+  if (d.workauth && d.workauth.kind) flags.push("The posting says: “" + d.workauth.text + "”");
   if (flags.length) { kids.push(h("div", { class: "jsect" }, "Check before applying")); for (const f of flags) kids.push(h("div", { class: "selectable" }, f)); }
   kids.push(h("div", { class: "jsect" }, "Posting check"));
   if (j.verifier === "none") kids.push(h("div", {}, "Not verified. Add " + j.key_name + " to .env to have this posting read for sponsorship, citizenship, class standing and graduation window."));
@@ -527,10 +552,28 @@ function jobDetail(r) {
     }
     if (checks.children.length) kids.push(checks);
   }
+  // For a row still to be applied to, or one that was given its list while it was.
+  if (r.workday && (d.skills || r.status === "shown")) { kids.push(h("div", { class: "jsect" }, "Skills to enter on Workday")); kids.push(skillsBlock(r, d)); }
   kids.push(h("div", { class: "jsect" }, "Cover letter"));
   kids.push(letterBlock(r, d));
   if (r.url) kids.push(h("div", { class: "jlink selectable" }, r.url));
   return h("div", { class: "detail", onclick: (e) => e.stopPropagation() }, kids);
+}
+
+// Workday's application form has a Skills box. Which skills go in it is decided in jobs/skills.py: at most
+// ten, the ones the posting names first, every one of them from the resume file. Clicking one copies it.
+function skillsBlock(r, d) {
+  const j = S.jobs, K = d.skills;
+  if (!K) return h("div", {}, j.letter_profile ? (S.jBusy || "Not read yet.")
+    : "Add jobs-data/resume.json first. The skills are taken from your resume, so nothing is suggested that it does not name.");
+  if (!K.skills.length) return h("div", { class: "selectable" }, K.note);
+  const chips = K.skills.map((s) => h("button", {
+    class: "jskill" + (s.posting ? " hit" : "") + (s.own ? "" : " other"),
+    title: (s.posting ? "Named in the posting." : "From your resume.")
+      + (s.own ? "" : " It is on another of your resume variants, not the " + (K.variant || "one you are sending") + " one.") + " Click to copy.",
+    onclick: async (e) => { e.stopPropagation(); if (await call("copy_text", s.name)) toast("Copied " + s.name); } }, s.name));
+  return h("div", {}, h("div", { class: "jskills" }, chips),
+    h("div", { class: "meta selectable" }, K.note + (K.read !== "page" && S.jBusy ? "  " + S.jBusy : "")));
 }
 
 // A letter is only ever drafted on request: it costs a page fetch and a long model call, and he does not
@@ -580,8 +623,18 @@ function toggleJob(r) {
   const opening = S.jOpen !== r.position;
   S.jOpen = opening ? r.position : null;
   renderJobs();
-  const j = S.jobs;
-  if (opening && r.status === "shown" && j.verifier === "llm" && !(r.detail || {}).verdict && !S.jBusy) verifyJob(r.position);
+  const j = S.jobs, d = r.detail || {};
+  if (!opening || r.status !== "shown" || S.jBusy) return;
+  // Verifying reads the page, and what the page says about skills is kept with the verdict, so a Workday
+  // row is only read for its skills when there is nothing to verify. A page that could not be read is
+  // left to the next Prepare, which tries it again; opening the row does not.
+  if (j.verifier === "llm" && !d.verdict) verifyJob(r.position);
+  else if (r.workday && j.letter_profile && (d.skills || {}).read == null) readSkills(r.position);
+}
+
+async function readSkills(position) {
+  const r = await call("jobs_skills", position);
+  if (r && r.started) { S.jBusy = "Reading posting " + position + " for its skills…"; renderJobs(); }
 }
 
 async function verifyJob(position) {
@@ -598,6 +651,9 @@ function renderJobs() {
   const facts = $("jFacts"); facts.replaceChildren();
   for (const [cls, text] of jobFacts(j)) facts.append(h("div", { class: cls }, text));
   $("jPrepare").disabled = !!S.jBusy;
+  const fl = $("jFloor");
+  fl.disabled = !!S.jBusy;
+  if (document.activeElement !== fl && !S.jFloorP) fl.value = j.sweep_floor == null ? "" : j.sweep_floor;
   $("jReport").disabled = !open || !!S.jBusy;
   $("jThrough").max = j.rows.length || 1;
   $("jResult").textContent = S.jReport;
@@ -605,9 +661,56 @@ function renderJobs() {
     const r = await call("jobs_close_batch");
     if (r) { toast("Skipped " + plural(r.skipped.length, "row")); S.jOpen = null; loadJobs(); refresh(true); }
   }) : "");
+  renderBans(j);
   const box = $("jList"); box.replaceChildren();
   if (!j.rows.length) { box.append(h("div", { class: "empty" }, "Nothing to show.")); return; }
   for (const r of j.rows) { box.append(jobRow(r)); if (S.jOpen === r.position) box.append(jobDetail(r)); }
+}
+
+// The do-not-apply list. Who is on it and why is decided in jobs/batch.py (bans). An entry worked out from a
+// rejection can be lifted here, which is the same as answering No on that application.
+function renderBans(j) {
+  const list = j.bans || [], box = $("jBans");
+  // A company can be on it twice (the seed file and a rejection, or two applications), so count names.
+  const names = new Set(list.map((b) => b.company.toLowerCase())).size;
+  $("jBanSub").textContent = list.length ? plural(names, "company", "companies") : "";
+  box.replaceChildren();
+  if (!list.length) { box.append(h("div", { class: "empty" }, "Nobody is on it. A company is added when it rejects you over a visa or citizenship.")); return; }
+  const label = { seed: "Seed file", manual: "By hand", email: "Rejection", posting: "Rejection", marked: "Marked" };
+  const tip = { seed: "From jobs-data/exclusions.seed.json. Edit the file to change it.", email: "The rejection email gives the reason.",
+    posting: "Rejected with nothing in between, and the posting would not sponsor. An inference: lift it if it is wrong.", marked: "You answered Yes on the application." };
+  for (const b of list)
+    box.append(h("div", { class: "row jwhy" }, h("span", { class: "st", title: tip[b.source] || "" }, label[b.source] || b.source),
+      h("div", { class: "main-col" }, h("div", { class: "title selectable" }, b.company + (b.role ? "  ·  " + b.role : "")),
+        b.why ? h("div", { class: "meta selectable" }, b.why.charAt(0).toUpperCase() + b.why.slice(1) + ".") : null,
+        b.text ? h("div", { class: "meta selectable jquote" }, "“" + b.text + "”") : null),
+      b.app_id ? confirmBtn("Lift", "btn", async () => {
+        if (await call("app_update", b.app_id, { work_auth: "no" })) {
+          // Lifting one entry brings the company back only when nothing else keeps it on the list.
+          const still = list.some((o) => o !== b && o.company.toLowerCase() === b.company.toLowerCase());
+          toast(still ? "Lifted. " + b.company + " has another entry on the list." : b.company + " is offered again", false, still ? 5000 : 0);
+          loadJobs(); refresh(true);
+        }
+      }) : null));
+}
+
+// Store the backlog floor when the field differs from what is stored. One request at a time: the field's
+// change event and a Prepare click can both ask, and a second write arriving after Prepare has started
+// would be refused.
+function saveFloor() {
+  if (S.jFloorP) return S.jFloorP;
+  const j = S.jobs, raw = $("jFloor").value.trim();
+  if (!j || (raw === "" ? null : Number(raw)) === j.sweep_floor) return Promise.resolve(true);
+  S.jFloorP = (async () => {
+    try {
+      const r = await call("jobs_sweep", raw);
+      if (!r) return false;
+      j.sweep_floor = r.sweep_floor;
+      toast(r.sweep_floor == null ? "Backlog sweep off" : "Backlog sweep on from score " + r.sweep_floor);
+      return true;
+    } finally { S.jFloorP = null; }
+  })();
+  return S.jFloorP;
 }
 
 async function prepareJobs() {
@@ -619,6 +722,7 @@ async function prepareJobs() {
     return;
   }
   delete btn.dataset.armed; btn.textContent = "Prepare";
+  if (!(await saveFloor())) return;
   const r = await call("jobs_prepare", $("jN").value);
   if (!r) return;
   if (r.started) { S.jBusy = "Starting…"; S.jReport = ""; renderJobs(); }
@@ -659,7 +763,7 @@ window.onJobs = (p) => {
   if (errs.length) toast(errs.join(", "), true);
   else if (p.kind === "letter" && p.letter && p.letter.error) toast(p.letter.error, true);
   else if (p.kind === "prepare")
-    toast(!p.rows ? "Nothing new and eligible" : p.created ? "Batch ready: " + plural(p.rows, "posting") + (p.carried ? ", " + p.carried + " carried over" : "") : "Nothing new; the open batch stands");
+    toast(!p.rows ? "Nothing new and eligible" : p.created ? "Batch ready: " + plural(p.rows, "posting") + (p.carried ? ", " + p.carried + " carried over" : "") + (p.swept ? ", " + p.swept + " from the backlog" : "") : "Nothing new; the open batch stands");
   loadJobs(); refresh(true);
 };
 
@@ -706,6 +810,7 @@ window.onScan = (p) => {
     toast(errs.length ? "Mail check finished with problems (" + errs.join(", ") + ")" : "Mail checked: " + p.found + " relevant message" + (p.found === 1 ? "" : "s"), !!errs.length);
     if (S.st) S.st.scanning = false;
     if (p.tracker) toast((errs.length ? "Finished with problems. " : "Mail checked. ") + p.tracker.applications + " applications, " + p.tracker.active + " active, " + p.tracker.rejected + " rejected", !!errs.length);
+    if (p.closed && p.closed.length) toast("Added to the do-not-apply list: " + p.closed.join(", ") + ". The Jobs tab shows why.", false, 9000);
     refresh(true);
   }
 };
@@ -767,6 +872,7 @@ function wire() {
   $("mPw").addEventListener("keydown", (e) => { if (e.key === "Enter") addAcct(); });
 
   $("jPrepare").onclick = prepareJobs;
+  $("jFloor").addEventListener("change", async () => { if (await saveFloor()) renderJobs(); });
   $("jReport").onclick = reportJobs;
   $("jThrough").addEventListener("keydown", (e) => { if (e.key === "Enter") reportJobs(); });
   $("jWhy").addEventListener("keydown", (e) => { if (e.key === "Enter") whyJobs(); if (e.key === "Escape") { e.target.value = ""; $("jWhyOut").replaceChildren(); } });

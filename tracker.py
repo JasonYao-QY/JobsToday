@@ -14,6 +14,10 @@ Matching an email to an application: same company (tolerant of "JPMorganChase" /
 "Chicago Trading Company (CTC)", "HRT" / "Hudson River Trading"), then the most similar role. When a company
 has several applications and the email doesn't name the role, it's attached to the likeliest one and flagged
 ("uncertain") so you can move it.
+
+One more thing is read off a record: whether its company turned you down over work authorization (a visa,
+citizenship, a clearance). work_auth_block() says so, and why, and the Jobs tab stops offering that
+company. It is derived like stage and status, so it too can be overridden by hand.
 """
 
 import datetime as dt
@@ -320,9 +324,13 @@ def event_from_item(item):
     if role is None:  # items from before the tracker existed
         role = title if (item.get("source") == "seed" and kind in ("applied", "rejection")
                          and looks_like_role(title, item.get("company", ""))) else extract_role(title, "", item.get("company", ""))
-    return {"key": item["key"], "date": item.get("date", ""), "kind": kind, "company": item.get("company", ""),
-            "role": role or "", "subject": title, "link": item.get("link", ""), "account": item.get("account", ""),
-            "platform": item.get("platform", ""), "source": item.get("source") or "mail"}
+    ev = {"key": item["key"], "date": item.get("date", ""), "kind": kind, "company": item.get("company", ""),
+          "role": role or "", "subject": title, "link": item.get("link", ""), "account": item.get("account", ""),
+          "platform": item.get("platform", ""), "source": item.get("source") or "mail"}
+    if "work_auth" in item:           # read by the scan; absent on mail from before it looked (see below)
+        ev["work_auth"] = item.get("work_auth") or ""
+        ev["work_auth_kind"] = item.get("work_auth_kind") or ""
+    return ev
 
 
 def ingest_items(d, items):
@@ -381,8 +389,83 @@ def derive(a, today=None):
         "events": [{"key": e["key"], "date": e.get("date", ""), "kind": e.get("kind"),
                     "label": EVENT_LABEL.get(e.get("kind"), e.get("kind")), "subject": e.get("subject", ""),
                     "link": e.get("link", ""), "uncertain": bool(e.get("uncertain")), "platform": e.get("platform", ""),
-                    "source": e.get("source", "mail")} for e in evs],
+                    "source": e.get("source", "mail"), "work_auth": e.get("work_auth") or ""} for e in evs],
+        "work_auth_manual": man.get("work_auth") or "",
     }
+
+
+# ----------------------------------------------------------------------------
+# work authorization: did this company turn you down over a visa, citizenship or a clearance?
+# ----------------------------------------------------------------------------
+
+WORK_AUTH_CHOICES = ("yes", "no")      # the hand override; empty means "work it out"
+
+
+def work_auth_block(a, posting=None):
+    """Why this application's company should not be applied to again, or None.
+
+    Rejection mail almost never names a reason, so the email alone would say "no" nearly every time.
+    Three things are looked at, most certain first:
+
+      "manual"   you said so on the Applications tab ("yes"), whatever the mail says. "no" lifts a block
+                 the rules below would raise, and nothing overrides it.
+      "email"    a rejection email itself gives work authorization as the reason.
+      "posting"  you were rejected with no assessment or interview in between, and the posting rules out
+                 a candidate who needs sponsorship. The posting's words come from the application's own
+                 mail (some confirmations paste the whole posting) or, passed in as `posting`, from the
+                 row on the Jobs tab the application was reported from. This one is an inference: the
+                 rejection does not say why, the posting says who was never going to get through.
+
+    posting   {"kind", "text"} for the posting this application went to, or None. Only jobs/ knows it.
+    -> {"source", "kind", "text", "date"}; text is the sentence relied on, "" for a manual block.
+    """
+    man = (a.get("manual") or {}).get("work_auth")
+    if man == "no":
+        return None
+    evs = a.get("events", [])
+    rejections = [e for e in evs if e.get("kind") == "rejection"]
+    when = rejections[-1].get("date", "") if rejections else last_date(a)
+    if man == "yes":
+        return {"source": "manual", "kind": "", "text": "", "date": when}
+    for e in rejections:
+        if e.get("work_auth"):
+            return {"source": "email", "kind": e.get("work_auth_kind") or "", "text": e["work_auth"],
+                    "date": e.get("date", "")}
+    view = derive(a)
+    if view["status"] != "rejected" or view["stage"] != "applied":
+        return None                     # still open, or it got as far as an assessment: not a screen-out
+    quoted = next((e for e in evs if e.get("kind") != "rejection" and e.get("work_auth")), None)
+    if quoted:
+        return {"source": "posting", "kind": quoted.get("work_auth_kind") or "", "text": quoted["work_auth"],
+                "date": when}
+    if posting and posting.get("text"):
+        return {"source": "posting", "kind": posting.get("kind") or "", "text": posting["text"], "date": when}
+    return None
+
+
+def work_auth_unread(d, account):
+    """{message key: (kind, date)} for this account's mail that was read before the scan looked for a
+    work-authorization line, so the record says nothing either way. The scan reads those again once."""
+    out = {}
+    for a in d["apps"]:
+        for e in a.get("events", []):
+            if e.get("source", "mail") == "mail" and e.get("account") == account and "work_auth" not in e:
+                out[e["key"]] = (e.get("kind", ""), e.get("date", ""))
+    return out
+
+
+def set_work_auth(d, found):
+    """Record what a re-read found: {message key: {"kind", "text"} or None}. None is recorded too (as
+    "looked, nothing there"), so the message is not read a third time. -> how many events were marked."""
+    n = 0
+    for a in d["apps"]:
+        for e in a.get("events", []):
+            if e.get("key") in found:
+                hit = found[e["key"]] or {}
+                e["work_auth"] = hit.get("text") or ""
+                e["work_auth_kind"] = hit.get("kind") or ""
+                n += 1
+    return n
 
 
 def totals(d, today=None):
@@ -467,6 +550,14 @@ def update(d, app_id, fields):
                 man[k] = v
             else:
                 man.pop(k, None)
+    if "work_auth" in fields:
+        v = fields["work_auth"] or None
+        if v and v not in WORK_AUTH_CHOICES:
+            raise ValueError("unknown work_auth %r" % v)
+        if v:
+            man["work_auth"] = v
+        else:
+            man.pop("work_auth", None)
     if "note" in fields:
         a["note"] = (fields["note"] or "").strip()
     return a

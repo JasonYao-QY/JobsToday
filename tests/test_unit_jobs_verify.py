@@ -1,11 +1,124 @@
-"""jobs/verify.py: no network, no API calls. Transports and fetchers are fakes."""
+# -*- coding: utf-8 -*-
+"""jobs/verify.py: where a posting is fetched from, how its page is read, what the model's answer means, and
+what is cached. No network and no API calls: transports and fetchers are fakes.
 
-import io
+A Workday posting is drawn by JavaScript, so its page holds no text. The same description is served as JSON
+one path away, and that is what gets fetched. Pinned here: every shape of Workday link the feed carries is
+turned into that address, nothing else is touched, and the JSON comes back as the posting's text.
+"""
 import json
+import os
+import sys
 import unittest
 import urllib.error
+from unittest import mock
 
-from jobs import verify
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from jobs import verify             # noqa: E402
+
+JSON = "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/Careers/job/Denver-CO/Software-Engineer-Intern_R1"
+SHARED = "https://wd3.myworkdaysite.com/wday/cxs/acme/Careers/job/Denver-CO/Software-Engineer-Intern_R1"
+
+
+class WhereAWorkdayPostingIsRead(unittest.TestCase):
+
+    def test_the_tenants_own_host(self):
+        self.assertEqual(
+            verify.page_url("https://acme.wd5.myworkdayjobs.com/Careers/job/Denver-CO/Software-Engineer-Intern_R1"),
+            (JSON, "workday"))
+
+    def test_a_locale_in_front_in_either_case(self):
+        for locale in ("en-US", "en-us", "fr-CA"):
+            url = "https://acme.wd5.myworkdayjobs.com/%s/Careers/job/Denver-CO/Software-Engineer-Intern_R1" % locale
+            self.assertEqual(verify.page_url(url), (JSON, "workday"), locale)
+
+    def test_the_shared_host_with_the_tenant_in_the_path(self):
+        for prefix in ("", "en-US/", "en-us/"):
+            url = ("https://wd3.myworkdaysite.com/%srecruiting/acme/Careers/job/Denver-CO/"
+                   "Software-Engineer-Intern_R1" % prefix)
+            self.assertEqual(verify.page_url(url), (SHARED, "workday"), prefix)
+
+    def test_what_follows_the_posting_is_dropped(self):
+        for tail in ("?source=LinkedIn", "#apply", "?utm_source=feed&ref=x#top"):
+            url = "https://acme.wd5.myworkdayjobs.com/Careers/job/Denver-CO/Software-Engineer-Intern_R1" + tail
+            self.assertEqual(verify.page_url(url), (JSON, "workday"), tail)
+
+    def test_everything_else_is_fetched_as_it_stands(self):
+        for url in ("https://boards.greenhouse.io/acme/jobs/1",
+                    "https://acme.wd5.myworkdayjobs.com/Careers",                 # the search page, not a posting
+                    "https://wd3.myworkdaysite.com/recruiting/acme/Careers",
+                    "https://example.test/?next=https://acme.wd5.myworkdayjobs.com/Careers/job/x/y_R1",
+                    "", None):
+            self.assertEqual(verify.page_url(url), (url, "html"), url)
+
+
+class _Reply(object):
+    def __init__(self, body):
+        self.body, self.headers = body, {"Content-Type": "application/json; charset=utf-8"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, n=-1):
+        return self.body
+
+
+class TheJsonIsThePosting(unittest.TestCase):
+
+    def _open(self, body):
+        asked = []
+
+        def opener(request, timeout=None):
+            asked.append((request.full_url, request.get_header("Accept")))
+            return _Reply(body)
+        return opener, asked
+
+    def test_both_hosts_give_the_postings_text(self):
+        body = json.dumps({"jobPostingInfo": {
+            "title": "Software Engineer Intern", "location": "Denver, CO", "timeType": "Full time",
+            "jobDescription": "<p>Build services in Python.</p><ul><li>SQL and Spark</li></ul>" + "<p>More.</p>" * 80,
+        }}).encode("utf-8")
+        for url, fetched in (
+                ("https://acme.wd5.myworkdayjobs.com/en-us/Careers/job/Denver-CO/Software-Engineer-Intern_R1", JSON),
+                ("https://wd3.myworkdaysite.com/recruiting/acme/Careers/job/Denver-CO/Software-Engineer-Intern_R1",
+                 SHARED)):
+            opener, asked = self._open(body)
+            page = verify.page_text(url, opener=opener)
+            self.assertEqual(asked, [(fetched, "application/json")])
+            self.assertEqual((page["kind"], page["readable"], page["error"]), ("workday", True, None))
+            self.assertTrue(page["text"].startswith("Software Engineer Intern\nDenver, CO\nFull time\n"))
+            self.assertIn("Build services in Python.\nSQL and Spark", page["text"])
+            self.assertNotIn("<", page["text"])
+
+    def test_a_reply_that_is_not_a_posting_is_reported_unreadable(self):
+        for body in (b"<html>Sign in</html>", b"{}", b'{"jobPostingInfo": null}', b"[]"):
+            opener, _ = self._open(body)
+            page = verify.page_text(
+                "https://acme.wd5.myworkdayjobs.com/Careers/job/Denver-CO/Software-Engineer-Intern_R1",
+                opener=opener)
+            self.assertFalse(page["readable"], body)
+            self.assertEqual(page["text"], "")
+            self.assertIn("no readable posting text", page["error"])
+
+
+
+class WhoIsChecked(unittest.TestCase):
+    """His degree, school and graduation are his own facts: they come from .env, never from the source."""
+
+    def test_the_candidate_line_comes_from_the_env_file(self):
+        with mock.patch.object(verify.env, "get", return_value="Master's student (M.S., Analytical University), "
+                                                              "graduating May 2028"):
+            self.assertIn("- Master's student (M.S., Analytical University), graduating May 2028.\n",
+                          verify.system_prompt())
+        with mock.patch.object(verify.env, "get", return_value=""):
+            self.assertIn("- Master's student (graduation date not given).\n", verify.system_prompt())
+
 
 LONG = ("This internship is for Summer 2027 in New York. Open to Master's students "
         "graduating between December 2026 and June 2028. ") * 8
@@ -36,27 +149,6 @@ def opener_for(body, ct="text/html; charset=utf-8", seen=None):
     return _open
 
 
-class PageUrl(unittest.TestCase):
-
-    def test_workday_goes_to_the_json_endpoint(self):
-        u = ("https://assurant.wd1.myworkdayjobs.com/en-US/Assurant_Careers/job/"
-             "United-States-Virtual/Summer-2027-Intern_R-115659")
-        got, kind = verify.page_url(u)
-        self.assertEqual(kind, "workday")
-        self.assertEqual(got, "https://assurant.wd1.myworkdayjobs.com/wday/cxs/assurant/"
-                              "Assurant_Careers/job/United-States-Virtual/Summer-2027-Intern_R-115659")
-
-    def test_without_locale(self):
-        u = "https://salesforce.wd12.myworkdayjobs.com/External_Career_Site/job/SF/SWE_JR1"
-        self.assertEqual(verify.page_url(u)[0],
-                         "https://salesforce.wd12.myworkdayjobs.com/wday/cxs/salesforce/"
-                         "External_Career_Site/job/SF/SWE_JR1")
-
-    def test_other_hosts_untouched(self):
-        u = "https://www.optiver.com/join-us/jobs/8604760002/?gh_jid=8604760002"
-        self.assertEqual(verify.page_url(u), (u, "html"))
-
-
 class PageText(unittest.TestCase):
 
     def test_html_strips_scripts_and_keeps_blocks(self):
@@ -76,17 +168,6 @@ class PageText(unittest.TestCase):
         self.assertTrue(p["readable"])
         self.assertIn("Master's students", p["text"])
         self.assertIn("minValue", p["text"])
-
-    def test_workday_json(self):
-        body = json.dumps({"jobPostingInfo": {
-            "title": "Summer 2027 Intern", "location": "Remote",
-            "jobDescription": "<p>%s</p>" % LONG}})
-        seen = []
-        p = verify.page_text("https://a.wd1.myworkdayjobs.com/en-US/S/job/X/Y_R1",
-                             opener=opener_for(body, "application/json", seen))
-        self.assertEqual(p["kind"], "workday")
-        self.assertIn("/wday/cxs/a/S/job/X/Y_R1", seen[0])
-        self.assertTrue(p["readable"])
 
     def test_js_shell_is_unreadable_not_a_guess(self):
         p = verify.page_text("https://x.example/job",
@@ -209,9 +290,6 @@ class CachedPath(unittest.TestCase):
         self.assertEqual(self.cache, {})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class UnreadablePage(unittest.TestCase):
     """403 from a job board is the common case, so the line he reads for it has to be a sentence, and it
@@ -226,3 +304,7 @@ class UnreadablePage(unittest.TestCase):
         self.assertEqual(v["error"], "HTTP Error 403: Forbidden")
         self.assertIn(v["error"], v["summary"])      # so the page knows to print one, not both
         self.assertFalse(v["readable"])
+
+
+if __name__ == "__main__":
+    unittest.main()

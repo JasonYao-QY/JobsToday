@@ -6,9 +6,10 @@ report, env, store) and the only one the Api calls; the others are leaves it com
   listings.py   fetch + cache the feed, parse, normalize locations, merge duplicate rows
   filters.py    eligibility from metadata, with a reason for every drop      (pure)
   rank.py       order, explain, pick the city and the resume variant         (pure)
+  pay.py        expected pay: the posting's figure, or our estimate          (pure)
   verify.py     per-posting eligibility read from the posting itself; the only place an LLM key is used
   state.py      SQLite: what the feed has shown us, what we have shown him, exclusions, verdict cache
-  batch.py      wires the five together
+  batch.py      wires them together
 
 Data lives in <data folder>/jobs-data/, never next to this source.
 """

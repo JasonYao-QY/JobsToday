@@ -134,6 +134,7 @@
     <!-- JOBS -->
     <section class="view" id="v-jobs">
       <div class="head"><h1>Jobs</h1><span class="pill" id="jPill"></span><div class="spacer"></div>
+        <label class="jnum" title="Backlog sweep: also offer postings from before the cutoff that score at least this much. Leave empty to keep the backlog shut.">Backlog from score<input class="field" id="jFloor" type="number" step="0.5" placeholder="off" autocomplete="off"></label>
         <label class="jnum" title="How many postings to ask for">Postings<input class="field" id="jN" type="number" min="1" max="100" value="20"></label>
         <button class="btn primary" id="jPrepare" title="Fetch the feed and put together the next batch">Prepare</button></div>
       <div class="jfacts" id="jFacts"></div>
@@ -149,6 +150,10 @@
         <div class="card-h"><h2>Why isn't a company here?</h2></div>
         <div class="add"><input class="field" id="jWhy" placeholder="Company name, then Return" autocomplete="off" spellcheck="false"></div>
         <div class="list" id="jWhyOut"></div>
+      </div>
+      <div class="card" style="margin-top:18px">
+        <div class="card-h"><h2>Do-not-apply list</h2><span class="sub" id="jBanSub"></span></div>
+        <div class="list" id="jBans"></div>
       </div>
     </section>
   </main>

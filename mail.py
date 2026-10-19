@@ -6,8 +6,13 @@ The phrase tables, classify(), company_from() and extract_due() are tuned agains
 with a fixture test that shows why (tests/fixtures/mail_samples.json).
 
 Public: scan_all, add_account, has_password, remove_account, LoginFailed, load_config, save_config,
-classify, company_from, extract_due, extract_minutes, clean_subject, KEYCHAIN_SERVICE (and CONFIG_FILE).
+classify, company_from, extract_due, extract_minutes, clean_subject, read_work_auth, KEYCHAIN_SERVICE
+(and CONFIG_FILE).
 Passwords never leave this module: callers add, check and remove accounts through the functions above.
+
+A message body does not leave it either. What the rest of the app gets is what was read out of it: a
+kind, a company, a deadline, and (read_work_auth) the one sentence, if there is one, that says the job is
+closed to someone who needs a visa.
 """
 
 import datetime as dt
@@ -20,6 +25,7 @@ import urllib.parse
 
 import tracker
 import icsparse
+import workauth
 from inbox import load_inbox, merge_inbox, save_inbox
 from store import APP_DIR, load_json, new_id, save_json
 from textutil import clip
@@ -767,15 +773,22 @@ def fetch_headers(M, uids):
     return out
 
 
-def fetch_bodies(M, uids, progress=None):
-    """-> {uid: {"text", "ics"}}. The window is 24 KB rather than 12: a calendar part sits after the text
-    parts in a multipart message, so a smaller read often cuts it off."""
+# How much of a message a scan reads, and how much of a long job email it reads when that much said nothing
+# about work authorization (read_work_auth_of). Counted in bytes of the raw message, headers included.
+BODY_WINDOW = 24000
+LONG_WINDOW = 100000
+
+
+def fetch_bodies(M, uids, progress=None, window=BODY_WINDOW):
+    """-> {uid: {"text", "ics", "cut"}}; cut is True for a message longer than the window. The window is
+    24 KB rather than 12: a calendar part sits after the text parts in a multipart message, so a smaller
+    read often cuts it off."""
     import email
     out = {}
     for n, chunk in enumerate(_chunks(uids, 25)):
         if progress and n and n % 8 == 0:
             progress(n * 25, len(uids))
-        typ, data = M.uid("FETCH", b",".join(chunk), "(BODY.PEEK[]<0.24000>)")
+        typ, data = M.uid("FETCH", b",".join(chunk), "(BODY.PEEK[]<0.%d>)" % window)
         if typ != "OK":
             continue
         for part in data:
@@ -784,11 +797,12 @@ def fetch_bodies(M, uids, progress=None):
             m = re.search(rb"UID (\d+)", part[0])
             if not m:
                 continue
+            cut = len(part[1]) >= window
             try:
                 msg = email.message_from_bytes(part[1])
-                out[m.group(1)] = {"text": body_text(msg), "ics": calendar_text(msg)}
+                out[m.group(1)] = {"text": body_text(msg), "ics": calendar_text(msg), "cut": cut}
             except Exception:
-                out[m.group(1)] = {"text": "", "ics": ""}
+                out[m.group(1)] = {"text": "", "ics": "", "cut": cut}
     return out
 
 
@@ -801,10 +815,57 @@ def first_event(ics):
     return None
 
 
-def make_item(acct, hd, body, kind, platform, event=None):
+def read_work_auth(kind, subject, body):
+    """What one job email says about work authorization -> {"kind", "text"} or None.
+
+    A rejection is read for a reason given ("we are unable to sponsor"). Any other job mail is read the
+    strict way a posting is, because some confirmations paste the whole posting under the thank-you and
+    its sponsorship line with it; the tracker holds that against a later rejection that names no reason.
+    """
+    text = (subject or "") + "\n" + (body or "")
+    return workauth.reason(text) if kind == "rejection" else workauth.restriction(text)
+
+
+def read_work_auth_of(M, messages):
+    """read_work_auth for several fetched job emails, reading the long ones further.
+
+    messages  [(id, kind, subject, uid, part)]: part is the message's entry from fetch_bodies; id is
+              whatever the caller knows the message by
+    -> {id: {"kind", "text"} or None}
+
+    Each is read as far as the scan's window went. One that was cut off there, is not a rejection and
+    has said nothing so far is fetched again up to LONG_WINDOW and read once more: a confirmation that
+    pastes the whole posting runs to tens of kilobytes, and the sponsorship paragraph is near the
+    posting's end. A rejection gives its reason at the top, so it is never fetched twice. A message
+    whose longer read could not be fetched is left out of the answer: nothing can be said about it yet.
+    """
+    out, longer = {}, []
+    for ident, kind, subject, uid, part in messages:
+        found = read_work_auth(kind, subject, part.get("text", ""))
+        if found is None and kind != "rejection" and part.get("cut"):
+            longer.append((ident, kind, subject, uid))
+        else:
+            out[ident] = found
+    if longer:
+        try:
+            more = fetch_bodies(M, [uid for _, _, _, uid in longer], window=LONG_WINDOW)
+        except Exception:               # imaplib, ssl, socket: these wait for the next scan
+            more = {}
+        for ident, kind, subject, uid in longer:
+            if uid in more:
+                out[ident] = read_work_auth(kind, subject, more[uid].get("text", ""))
+    return out
+
+
+_READ_IT = object()                     # make_item's auth, when the caller has not read the message for it
+
+
+def make_item(acct, hd, body, kind, platform, event=None, auth=_READ_IT):
     """event is a parsed invitation (icsparse) when the message carried one. For kind "event" it is the
     item; for a job kind its start replaces the date extract_due guessed out of the prose, because an
-    invitation states the time rather than implying it."""
+    invitation states the time rather than implying it. auth is what the message says about work
+    authorization when the caller has read it already (the scan reads a long message further than
+    `body` goes); left out, `body` is read for it."""
     company = (event.get("organizer") or "") if kind == "event" else company_from(hd, body, platform)
     due, due_text = "", ""
     mins = None
@@ -831,25 +892,76 @@ def make_item(acct, hd, body, kind, platform, event=None):
         parts.append(fmt_when(due))
     elif due_text:
         parts.append(clip(due_text, 40))
+    if kind not in tracker.EVENT_KINDS:
+        auth = None
+    elif auth is _READ_IT:
+        auth = read_work_auth(kind, hd["subject"], body)
+    if auth and kind == "rejection":
+        parts.append("gives the reason: " + workauth.KIND_LABEL.get(auth["kind"], auth["kind"]))
     msgid = hd["msgid"].strip("<>")
     link = ""
     if msgid:
         link = "https://mail.google.com/mail/?authuser=%s#search/rfc822msgid:%s" % (acct, urllib.parse.quote(msgid, safe=""))
-    return {"id": new_id(), "key": acct + ":" + (msgid or hd["uid"].decode()), "account": acct, "date": hd["date"],
+    item = {"id": new_id(), "key": acct + ":" + (msgid or hd["uid"].decode()), "account": acct, "date": hd["date"],
             "company": company, "kind": kind, "platform": platform,
             "title": clip((event.get("summary") or hd["subject"]) if kind == "event" else hd["subject"], 110),
             "role": tracker.extract_role(hd["subject"], body, company) if kind in tracker.EVENT_KINDS else "",
             "detail": " · ".join(parts), "due": due, "due_text": due_text, "mins": mins,
             "status": "done" if kind == "oa_done" else "open", "link": link}
+    if kind in tracker.EVENT_KINDS:
+        # Always set, even when empty: "read, and it says nothing" is not "never read" (see reread_work_auth).
+        item["work_auth"] = auth["text"] if auth else ""
+        item["work_auth_kind"] = auth["kind"] if auth else ""
+    return item
 
 
 def msg_key(acct, hd):
     return acct + ":" + (hd["msgid"].strip("<>") or hd["uid"].decode())
 
 
-def scan_account(acct, pw, cfg, days, progress, since=None, known=(), read=None):
+# Mail read before the scan looked for a work-authorization line is read again, this many at a scan.
+REREAD_LIMIT = 600
+
+
+def reread_work_auth(M, acct, heads, wanted, days):
+    """Read again job mail the tracker already holds, for what it says about work authorization.
+
+    A body is never kept, so the only way to ask an old message a new question is to fetch it again.
+    This happens once per message: whatever is found, or that nothing was, is recorded on its event.
+
+    wanted   {message key: (kind, date)}, from tracker.work_auth_unread
+    heads    the headers this scan already fetched; a wanted message among them needs no second search
+    -> {key: {"kind", "text"} or None}
+       None for a message that says nothing, and for one no longer in the mailbox (so it is not looked
+       for again). A message whose body could not be fetched is left out, and tried at the next scan.
+       Long messages are read further than a scan reads (read_work_auth_of).
+    """
+    at = {}
+    for h in heads:
+        k = msg_key(acct, h)
+        if k in wanted:
+            at[k] = h
+    dates = [wanted[k][1] for k in wanted if k not in at and wanted[k][1]]
+    if dates:
+        # Older than this scan's window: one more search, from the day before the oldest of them.
+        start = (to_date(min(dates)) - dt.timedelta(days=1)).isoformat()
+        for h in fetch_headers(M, imap_search(M, days, start)):
+            k = msg_key(acct, h)
+            if k in wanted and k not in at:
+                at[k] = h
+    bodies = fetch_bodies(M, [h["uid"] for h in at.values()])
+    out = read_work_auth_of(M, [(k, wanted[k][0], h["subject"], h["uid"], bodies[h["uid"]])
+                                for k, h in at.items() if h["uid"] in bodies])
+    for k in wanted:
+        if k not in at:
+            out[k] = None
+    return out
+
+
+def scan_account(acct, pw, cfg, days, progress, since=None, known=(), read=None, reread=None, reread_out=None):
     """since='YYYY-MM-DD' reads everything from that date (history); known = message keys already processed,
-    which are skipped so a scan only reads new mail."""
+    which are skipped so a scan only reads new mail. reread = older job mail to ask about work
+    authorization (see reread_work_auth); the answers are put into the dict reread_out."""
     import imaplib
     host = (cfg.get("hosts") or {}).get(acct, "imap.gmail.com")
     M = imaplib.IMAP4_SSL(host, 993, ssl_context=ssl.create_default_context(), timeout=90)
@@ -872,7 +984,7 @@ def scan_account(acct, pw, cfg, days, progress, since=None, known=(), read=None)
         progress("%s: reading %d new message%s…" % (acct, len(cands), "" if len(cands) == 1 else "s"))
         bodies = fetch_bodies(M, [c["uid"] for c in cands],
                               progress=lambda i, n: progress("%s: reading %d of %d…" % (acct, i, n)))
-        items = []
+        picked = []
         for hd in cands:
             if read is not None and hd["uid"] in bodies:
                 read[msg_key(acct, hd)] = hd["date"]
@@ -884,7 +996,26 @@ def scan_account(acct, pw, cfg, days, progress, since=None, known=(), read=None)
                 if event is None:
                     continue
                 kind, platform = "event", ""
-            items.append(make_item(acct, hd, body, kind, platform, event))
+            picked.append((hd, part, body, kind, platform, event))
+        # Job mail is read for a work-authorization line, the long messages further than their body here.
+        said = read_work_auth_of(M, [(hd["uid"], kind, hd["subject"], hd["uid"], part)
+                                     for hd, part, _, kind, _, _ in picked
+                                     if kind in tracker.EVENT_KINDS and hd["uid"] in bodies])
+        items = []
+        for hd, part, body, kind, platform, event in picked:
+            item = make_item(acct, hd, body, kind, platform, event, auth=said.get(hd["uid"]))
+            if kind in tracker.EVENT_KINDS and hd["uid"] not in said:
+                # Its body, or the longer read of it, could not be fetched. Left unmarked, the message
+                # is read again by the next scan (reread_work_auth).
+                del item["work_auth"], item["work_auth_kind"]
+            items.append(item)
+        if reread and reread_out is not None:
+            progress("%s: reading %d earlier job message%s again for a visa or citizenship line…"
+                     % (acct, len(reread), "" if len(reread) == 1 else "s"))
+            try:
+                reread_out.update(reread_work_auth(M, acct, heads, reread, days))
+            except Exception:           # the scan itself is done; whatever was not re-read waits for the next one
+                pass
         return items
     finally:
         try:
@@ -908,6 +1039,7 @@ def scan_all(cfg, progress=lambda t: None, history=False):
     tr["read"] = {k: v for k, v in tr["read"].items() if v >= keep}
     known = {i.get("key") for i in inbox["items"]} | set(tr["seen"])
     found, errors, counts, full_done = [], {}, {}, []
+    reread = {}                                  # message key -> what an older message says about work authorization
     for acct in accounts:
         progress("Connecting to %s…" % acct)
         pw = password_get(acct, cfg)
@@ -917,10 +1049,11 @@ def scan_all(cfg, progress=lambda t: None, history=False):
         full = history or acct not in tr["history"]
         if full:
             progress("%s: reading your mail since %s (first time only, a few minutes)…" % (acct, short_date(since)))
+        again = dict(sorted(TR.work_auth_unread(tr, acct).items(), key=lambda kv: kv[1][1])[-REREAD_LIMIT:])
         try:
             items = scan_account(acct, pw, cfg, days, progress, since=since if full else None,
                                  known=set(tr["seen"]) if history else known | set(tr["read"]),
-                                 read=tr["read"])
+                                 read=tr["read"], reread=again, reread_out=reread)
         except Exception as e:  # imaplib errors, ssl, socket
             errors[acct] = re.sub(r"\s+", " ", str(e))[:160] or e.__class__.__name__
             continue
@@ -936,6 +1069,7 @@ def scan_all(cfg, progress=lambda t: None, history=False):
     tr.setdefault("read", {}).update(read)
     TR.ingest_items(tr, inbox["items"])
     TR.ingest_items(tr, found)
+    TR.set_work_auth(tr, reread)
     if full_done:
         TR.drop_seed_events(tr, full_done)
         for a in full_done:

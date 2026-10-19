@@ -6,17 +6,28 @@ parts are the explanation: he will disagree with an order and will want to
 see why something placed where it did (proposal §7.4), so every point is
 attached to a sentence, and nothing else moves the score.
 
-Preferences, in his order (proposal §6):
+Preferences, in his order (proposal §6; the firm part revised 2026-10-03):
   1. model-building work above evaluation / QA framing; "model risk
      validation" and similar rank low even at good firms
-  2. large firms' SWE and AIML tracks above small robotics startups
+  2. the firm: top-tier trading firms and FAANG-level tech first, then
+     strong firms, then other large employers, all of them above small
+     robotics startups
   3. SWE roles in the Bay Area or Seattle; finance roles in NYC, Chicago
      or Boston; pick the preferred city of a multi-city req
 
 The weights encode that order: the work-type part spans the widest range
-(-6 to +6), firm size and city +3 each, then +-1 adjustments. Work type
-does not strictly dominate: a large-firm analytics role in a preferred
-city (-1+3+3) still ties a small-firm SWE role elsewhere (+5).
+(-6 to +6), the firm tier 0 to +6, city up to +3, then +-1 adjustments.
+
+The firm part is a tier table, not a yes/no. It used to be one "large
+firm" flag worth +3, which gave General Motors and Jane Street the same
+credit and let a preferred city outweigh the difference between them: an
+ML role at a carmaker's Bay Area office (6+3+3) outranked a software role
+at any trading firm in New York (5+3+3). Three tiers (+6 / +4 / +2) are
+what separate them now.
+
+Work type still does not strictly dominate: a top-tier firm's analytics
+role in a preferred city (-1+6+3) outranks an unknown firm's SWE role
+elsewhere (+5).
 """
 
 import re
@@ -24,6 +35,7 @@ import re
 __all__ = [
     "DEFAULT_PREFS",
     "is_finance",
+    "firm_tier",
     "resume_for",
     "score",
     "rank",
@@ -61,34 +73,67 @@ DEFAULT_PREFS = {
          r"\banalyst\b|\banalytics\b|\bbusiness intelligence\b|\bproduct\b|\boperations\b"
          r"|\binvestment banking\b|\bmarketing\b"),
     ],
-    "large": [
-        "Google", "Alphabet", "Apple", "Microsoft", "Amazon", "Amazon Web Services",
-        "Meta", "NVIDIA", "Netflix", "Salesforce", "Adobe", "Oracle", "IBM", "Intel",
-        "AMD", "Qualcomm", "Cisco", "Uber", "Lyft", "Airbnb", "LinkedIn", "Snap",
-        "Pinterest", "Stripe", "Databricks", "Snowflake", "Waymo", "Tesla", "Intuit",
-        "ServiceNow", "Workday", "Dell Technologies", "HP", "HP IQ", "Visa",
-        "Mastercard", "PayPal", "Bloomberg", "Walmart", "Target", "Capital One",
-        "JPMorgan Chase", "Goldman Sachs", "Morgan Stanley", "Citadel",
-        "Citadel Securities", "Jane Street", "Two Sigma", "Hudson River Trading",
-        "D. E. Shaw", "Susquehanna International Group (SIG)", "Optiver",
-        "IMC Trading", "Roblox", "Electronic Arts", "Epic Games", "Datadog",
-        "Cloudflare", "DoorDash", "Instacart", "Coinbase", "Robinhood", "Figma",
-        "Notion", "Scale AI", "OpenAI", "Anthropic", "Samsung", "Sony", "Siemens",
-        "Bosch", "GE Vernova", "General Motors", "Ford", "Marvell", "Micron",
-        "Broadcom", "Texas Instruments", "Applied Materials", "Cadence", "Synopsys",
-        "Autodesk", "Palo Alto Networks", "CrowdStrike", "Twilio", "Zoom", "Dropbox",
-        "eBay", "Expedia", "Wayfair", "State Farm", "Allstate", "Progressive",
-        "Liberty Mutual", "MetLife", "Prudential", "Fidelity Investments", "BlackRock",
-        "Charles Schwab", "American Express", "Wells Fargo", "Bank of America",
-        "Citi", "Citigroup", "Disney", "Nike", "Johnson & Johnson", "Nasdaq",
-        "CME Group", "Intercontinental Exchange", "S&P Global", "Moody's", "MSCI",
-        "Bridgewater Associates", "Millennium", "Point72", "DRW", "Jump Trading",
-        "Akuna Capital", "Tower Research Capital", "Rippling", "Brex", "Ramp",
-        "Plaid", "Chime", "Affirm", "Block", "Shopify", "Spotify", "Reddit",
-        "Duolingo", "Atlassian", "Splunk", "VMware", "Arm", "Lockheed Martin",
+    # (points, label, names) — first match wins. A name counts only when its
+    # company key equals the listing's, so each firm is spelled the way the
+    # feed spells it ("Five Rings Capital", "Akuna Capital University")
+    # next to its usual name. Loose matching is not used here on purpose:
+    # it files "Capital Group" under every firm with Capital in its name.
+    # Which tier a firm sits in is his call; moving a name between the
+    # lists is the whole edit.
+    "tiers": [
+        (6, "top-tier firm", [
+            # FAANG-level tech and the frontier AI labs
+            "Google", "Alphabet", "Google DeepMind", "Apple", "Microsoft", "Amazon",
+            "Amazon Web Services", "Meta", "Meta Platforms", "NVIDIA", "Netflix", "OpenAI",
+            "Anthropic", "xAI", "Databricks", "Stripe", "Waymo", "Uber", "Airbnb", "LinkedIn",
+            # the trading firms and funds that recruit at that level
+            "Citadel", "Citadel Securities", "Jane Street", "Jane Street Capital", "Two Sigma",
+            "Hudson River Trading", "D. E. Shaw", "Jump Trading", "Optiver", "IMC Trading",
+            "Susquehanna International Group (SIG)", "Susquehanna International Group", "DRW",
+            "Tower Research Capital", "Five Rings", "Five Rings Capital", "Radix Trading",
+            "XTX Markets", "PDT Partners", "Renaissance Technologies", "Bridgewater",
+            "Bridgewater Associates", "Millennium", "Millennium Management", "Point72",
+            "AQR Capital Management", "Headlands Technologies",
+        ]),
+        (4, "strong firm", [
+            "Salesforce", "Adobe", "Snowflake", "Palantir", "Tesla", "SpaceX", "Lyft", "Snap",
+            "Pinterest", "DoorDash", "Instacart", "Coinbase", "Robinhood", "Figma", "Notion",
+            "Scale AI", "Roblox", "Datadog", "Cloudflare", "Rippling", "Ramp", "Brex", "Plaid",
+            "Block", "Affirm", "Chime", "Shopify", "Spotify", "Reddit", "Duolingo", "Atlassian",
+            "Dropbox", "Bloomberg", "Intuit", "ServiceNow", "Workday", "Qualcomm", "AMD", "Twilio",
+            "Zoom", "Discord", "MongoDB", "Confluent", "Samsara", "Verkada", "Harvey", "Sierra",
+            "Glean", "Decagon", "Perplexity", "Perplexity AI", "Cohere", "Together AI",
+            "Applied Intuition", "Zoox", "Nuro", "Aurora", "Aurora Innovation", "Skydio",
+            "TikTok", "ByteDance", "Epic Games", "Riot Games", "Electronic Arts", "Kensho",
+            "Goldman Sachs", "Morgan Stanley", "JPMorgan Chase", "BlackRock", "Capital One",
+            "Akuna Capital", "Akuna Capital University", "Virtu Financial",
+            "Chicago Trading Company", "Old Mission", "Belvedere Trading", "DV Trading", "Voleon",
+            "Arrowstreet Capital", "Squarepoint Capital", "Schonfeld", "Balyasny",
+            "Walleye Capital", "Verition Fund Management", "Geneva Trading", "Flow Traders",
+            "Wolverine Trading", "Peak6", "Garda Capital Partners", "Quantbot Technologies",
+            "Brevan Howard", "Man Group", "Aquatic Capital Management", "Marshall Wace",
+            "WorldQuant", "G-Research", "Maven Securities", "Viking Global", "Capula",
+            "TransMarket Group",
+        ]),
+        (2, "large firm", [
+            "Oracle", "IBM", "Intel", "Cisco", "Dell Technologies", "HP", "HP IQ",
+            "Hewlett Packard (HP)", "Visa", "Mastercard", "PayPal", "Walmart", "Target", "Samsung",
+            "Samsung Research America", "Sony", "Sony Interactive Entertainment", "Siemens",
+            "Bosch", "Robert Bosch", "GE Vernova", "General Motors", "Ford", "Boeing", "Honeywell",
+            "Motorola", "Nokia", "Marvell", "Micron", "Micron Technology", "Broadcom",
+            "Texas Instruments", "Applied Materials", "Cadence", "Cadence Design Systems",
+            "Synopsys", "Autodesk", "Palo Alto Networks", "CrowdStrike", "eBay", "Expedia",
+            "Wayfair", "State Farm", "Allstate", "Allstate Insurance Company", "Progressive",
+            "Liberty Mutual", "MetLife", "Prudential", "Prudential Financial",
+            "Fidelity Investments", "Charles Schwab", "American Express", "Wells Fargo",
+            "Bank of America", "Citi", "Citigroup", "Barclays", "Deutsche Bank", "UBS", "BNY",
+            "Royal Bank of Canada", "Disney", "The Walt Disney Company", "Nike",
+            "Johnson & Johnson", "Nasdaq", "CME Group", "Intercontinental Exchange",
+            "S&P Global", "Moody's", "MSCI", "Splunk", "VMware", "Arm", "Lockheed Martin",
+        ]),
     ],
-    # Small robotics startups rank below large firms (proposal §6). Only
-    # applied when the company is not in `large`.
+    # Small robotics startups rank below the tiered firms (proposal §6). Only
+    # applied when the company is in no tier.
     "robotics": r"\brobot\w*\b|\bautonom\w*\b|\bdrone\w*\b",
     "finance_names": [
         "Citadel", "Citadel Securities", "Jane Street", "Two Sigma",
@@ -121,7 +166,6 @@ DEFAULT_PREFS = {
         "swe": {"bay_area": 3, "seattle": 3, "nyc": 1, "boston": 1, "chicago": 1},
         "finance": {"nyc": 3, "chicago": 3, "boston": 3, "bay_area": 1, "seattle": 1},
     },
-    "large_points": 3,
     "robotics_points": -1,
     "masters_points": 1,
     "bachelors_tag_points": -1,
@@ -156,6 +200,17 @@ def is_finance(listing_or_verdict, prefs=None, company_key=None):
     return bool(_T(prefs["finance_words"]).search(company))
 
 
+def firm_tier(company, prefs=None, company_key=None):
+    """(points, label) of the first tier that names `company`, or None when
+    no tier does. An untiered firm is not marked down: most of the feed is
+    firms nobody has an opinion about, and they score 0 here."""
+    prefs = prefs or DEFAULT_PREFS
+    for points, label, names in prefs["tiers"]:
+        if _in(company, names, company_key):
+            return points, label
+    return None
+
+
 # --------------------------------------------------------------------------
 # resume variant
 
@@ -179,7 +234,7 @@ def resume_for(verdict, prefs=None, company_key=None):
     SWE-fin carries the payments/KYC-AML and regulatory bullets plain SWE
     does not; it is the pick for software roles at trading firms, banks,
     exchanges and payments companies. Quant *research* at those firms goes
-    to Data (the BlackRock precedent), quant *development* to SWE-fin.
+    to Data (his correction of 2026-10-18), quant *development* to SWE-fin.
     """
     title = verdict.get("title") or ""
     fin = is_finance(verdict, prefs, company_key)
@@ -243,9 +298,9 @@ def score(verdict, prefs=None, company_key=None, now=None):
     else:
         parts.append(_part(0, "Work type: not recognised from the title.", "work type unclear"))
 
-    large = _in(company, prefs["large"], company_key)
-    if large:
-        parts.append(_part(prefs["large_points"], "Large firm.", "large firm"))
+    tier = firm_tier(company, prefs, company_key)
+    if tier:
+        parts.append(_part(tier[0], tier[1].capitalize() + ".", tier[1]))
     elif _T(prefs["robotics"]).search(company + " " + title):
         parts.append(_part(prefs["robotics_points"], "Small robotics company.", "small robotics company"))
 
