@@ -23,6 +23,7 @@ company. It is derived like stage and status, so it too can be overridden by han
 import datetime as dt
 import json
 import os
+import html
 import re
 import time
 import uuid
@@ -84,11 +85,19 @@ def new_id():
 
 ROLE_WORD = re.compile(r"\b(intern|interns|internship|internships|co-?op|engineer|engineering|developer|development|"
                        r"scientist|science|analyst|quant|quantitative|research|researcher|program|programme|"
-                       r"associate|fellow|fellowship|apprentice|apprenticeship|trader|designer|swe|sde|technologist)\b",
+                       r"associate|fellow|fellowship|apprentice|apprenticeship|trader|designer|swe|sde|technologist|"
+                       r"graduate|specialist|architect|programmer|qr|qs|qd|qst|qrst)\b",
                        re.I)
 CUES = [
-    r"application (?:for|to) (?:the |our |a |an )?(?:position(?: of)? |role(?: of)? )?",
-    r"(?:applying|apply|applied) (?:to|for) (?:the |our |a |an )?(?:position(?: of)? |role(?: of)? )?",
+    r"business process: job application: (?:[a-z]+ [a-z]+ - )?",          # Workday's receipt line
+    r"(?:for|to) the following (?:position|role|job|opening)s?:?\s*",
+    r"your application\s*[–—:-]\s*",
+    r"(?:assessment|challenge|test|interview)(?: [\w.'’-]+){0,4}? for (?:the |our |a |an )?",
+    r"profile for (?:the |our )?",
+    r"application (?:for|to) (?:the following (?:position|role)s?:?\s*|the |our |a |an )?"
+    r"(?:position(?: of)? |role(?: of)? )?",
+    r"(?:applying|apply|applied) (?:to|for) (?:the following (?:position|role)s?:?\s*|the |our |a |an )?"
+    r"(?:position(?: of)? |role(?: of)? )?",
     r"interest in (?:the |our |a |an )?(?:role of |position of |position |role )?",
     r"(?:submission|submitted|resume/cv|resume|cv|candidacy) (?:to|for) (?:the |our )?(?:following position: ?)?",
     r"reviewed your (?:application|submission|candidacy) for (?:the |our )?",
@@ -105,7 +114,8 @@ if name_tokens():
     _NAME_STOP = r"|\s+-\s+(?:%s)\b" % "|".join(re.escape(t) for t in name_tokens())
 # where a role phrase stops
 STOP_RE = re.compile(
-    r"(?:\s+(?:position|role|opening|job|requisition|posting)\b"
+    r"(?:\s+(?:positions?|roles?|openings?|jobs?|requisitions?|postings?)\b|\s+on\s+\d{1,2}/\d{1,2}/"
+    r"|\s+[-–—]\s+\d{5,}\b|\s+(?:interview process|which|that will|who)\b"
     r"|\s+(?:at|with|here at)\s+(?=[A-Z0-9])"
     r"|[!?\n]|\.\s|\.$|\s\.|\s,"
     r"|,?\s+and\s+(?:for|we|are|will|is|would|appreciate|have|our|it|the)\b"
@@ -118,11 +128,21 @@ REQ_ID = re.compile(r"(?:^|\s)(?:[A-Z]{1,4}-?\d{4,}|R-?\d{4,}|\d{4}-\d{3,}|\d{5,
 PAREN_ID = re.compile(r"\s*\((?:ID:?\s*)?(?:[A-Z]{0,4}-?)?\d{5,}\)|\s*,\s*\d{5,}\b|\s*\[not available\]", re.I)
 
 
+# Not a role, though each passes for one: what a mail says when it names no role.
+GENERIC_ROLES = {"internship program", "internship programme", "internship", "internships", "program", "intern",
+                 "interns", "co-op", "role", "position", "opportunity", "summer internship"}
+
+
 def clean_role(s):
-    s = s.replace(" ", " ")
+    s = s.replace("\u00a0", " ")
     s = re.sub(r"\s+", " ", s).strip()
+    # "Initech Capital's 2027 Summer Internship Program": the company's name is not part of the role.
+    s = re.sub(r"^(?:[\w&.\-]+\s+){0,3}[\w&.\-]+['’]s\s+", "", s)
+    s = re.sub(r"^(?:we are |we're )?(?:reviewing|considering|processing) (?:your )?application for\s+", "", s,
+               flags=re.I)
     s = PAREN_ID.sub("", s)
     s = REQ_ID.sub(" ", " " + s).strip()
+    s = re.sub(r"\b(?:req|requisition)(?:\s*(?:id|#|no\.?))?\s+", "", s, flags=re.I)
     s = re.sub(r"\s+([,.)\]])", r"\1", s)
     s = re.sub(r"[\[\]]", "", s)
     s = re.sub(r"^(?:(?:the|our|a|an|for|to|of)\s+)+", "", s, flags=re.I)
@@ -141,6 +161,8 @@ def looks_like_role(s, company=""):
         return False
     if BAD_START.match(s) or "@" in s or "http" in s.lower():
         return False
+    if re.sub(r"^(?:the|our|an?)\s+", "", s.lower()).strip() in GENERIC_ROLES:
+        return False
     ctoks = set(tokens(company)) - {"the"}
     rest = " ".join(t for t in tokens(s) if t not in ctoks)
     return bool(ROLE_WORD.search(rest))
@@ -149,11 +171,13 @@ def looks_like_role(s, company=""):
 def extract_role(subject, body, company=""):
     """-> role string or ''. Body first (it's where ATSs put 'the X position'), then the subject."""
     for text in ((body or "")[:1500], subject or ""):
-        text = re.sub(r"[ \t\r]+", " ", text.replace("&amp;", "&").replace("&#39;", "'"))
+        text = re.sub(r"[ \t\r]+", " ", html.unescape(text).replace("\u00a0", " "))
         for m in CUE_RE.finditer(text):
             rest = text[m.end(): m.end() + 170]
             stop = STOP_RE.search(rest)
             cand = clean_role(rest[: stop.start()] if stop else rest)
+            if company and cand.lower().startswith(company.lower() + " "):
+                cand = cand[len(company) + 1:]          # "Initech Req R123456 Summer 2027 Internship"
             if looks_like_role(cand, company):
                 return cand[:110]
     # subject shapes like "Your Application with Dover Scientific - R&D Software Engineering Intern (602115)"
@@ -186,9 +210,24 @@ def company_key(s):
     return re.sub(r"[^a-z0-9]", "", " ".join(t for t in tokens(s) if t not in COMPANY_DROP))
 
 
+# Short names a company goes by in mail, and the full name its postings and applications use. same_company
+# treats each pair as one company, and the inbox shows the full name, so an assessment mailed as "XYZ" lands
+# on the application filed under the long name and reads the same. Keys are company_key()s.
+ALIASES = {"ctc": "Chicago Trading Company", "gm": "General Motors", "mlp": "Millennium Management",
+           "sig": "Susquehanna International Group", "hrt": "Hudson River Trading", "jpmc": "JPMorgan Chase",
+           "jpm": "JPMorgan Chase", "bofa": "Bank of America", "dfa": "Dimensional Fund Advisors",
+           "spgi": "S&P Global", "fisglobal": "FIS", "imc": "IMC Trading", "amex": "American Express"}
+
+
+def canonical_company(name):
+    """The name an alias stands for ("CTC" -> "Chicago Trading Company"), or the name itself."""
+    return ALIASES.get(company_key(name), name)
+
+
 def same_company(a, b):
     if not a or not b:
         return False
+    a, b = canonical_company(a), canonical_company(b)
     ka, kb = company_key(a), company_key(b)
     if ka and ka == kb:
         return True
@@ -294,6 +333,10 @@ def new_app(ev):
             "created": ev.get("date") or time.strftime("%Y-%m-%d"), "events": [], "manual": {}, "note": ""}
 
 
+def _event_order(e):
+    return e.get("date", ""), STAGES.index(e["kind"]) if e["kind"] in STAGES else 9
+
+
 def ingest(d, ev):
     """Attach one classified email to an application (creating it if needed). Idempotent by ev['key']."""
     if not ev.get("key") or ev.get("kind") not in EVENT_KINDS or ev["key"] in d["seen"]:
@@ -308,7 +351,7 @@ def ingest(d, ev):
     ev = dict(ev)
     ev["uncertain"] = bool(uncertain)
     target["events"].append(ev)
-    target["events"].sort(key=lambda e: (e.get("date", ""), STAGES.index(e["kind"]) if e["kind"] in STAGES else 9))
+    target["events"].sort(key=_event_order)
     d["seen"][ev["key"]] = target["id"]
     return target
 
@@ -341,6 +384,64 @@ def ingest_items(d, items):
         if ev and ingest(d, ev):
             n += 1
     return n
+
+
+# What a new reading of an email may change on its event. Where it is filed, and whether it was filed by
+# hand ("moved", "uncertain"), stay as they are.
+READ_FIELDS = ("kind", "company", "role", "subject", "link", "platform", "work_auth", "work_auth_kind")
+
+
+def reread(d, account, keys, items, misfiled=lambda company: False):
+    """Give the records the reading the mail scan now makes of messages it read again (mail.RULES_VERSION).
+
+    keys      every message of `account` that was read again
+    items     what the scan made of them (inbox items); mail that is not a job event has none
+    misfiled  says whether an application's company is no employer at all but a platform's or a mail
+              service's name (mail.py knows those names; this module does not)
+
+    An event takes the new reading where it is filed. Only an event filed under such a name ("CodeSignal")
+    that now reads as another company's, and was never moved by hand, is taken out and matched again the
+    way new mail is. A real company's event stays put even when the new reading names another company
+    (a TikTok assessment for a ByteDance application). An event whose message is no longer a job event at
+    all (a job alert once read as an interview) is dropped. A deleted application's mail stays gone, and an
+    application left with no events, no hand edits and no note goes.
+    -> {"updated", "moved", "dropped", "added"} counts."""
+    keys = set(keys)
+    new = {}
+    for it in items:
+        ev = event_from_item(it)
+        if ev and ev["key"] in keys:
+            new[ev["key"]] = ev
+    counts = {"updated": 0, "moved": 0, "dropped": 0, "added": 0}
+    for a in d["apps"]:
+        kept = []
+        for e in a["events"]:
+            k = e.get("key")
+            if e.get("source", "mail") != "mail" or e.get("account") != account or k not in keys:
+                kept.append(e)
+                continue
+            ev = new.get(k)
+            if ev is None:
+                counts["dropped"] += 1
+                d["seen"].pop(k, None)
+                continue
+            if not e.get("moved") and not (a.get("manual") or {}).get("company") and misfiled(app_company(a)) \
+                    and not same_company(app_company(a), ev.get("company", "")):
+                counts["moved"] += 1
+                d["seen"].pop(k, None)              # matched again below
+                continue
+            before = {f: e.get(f) for f in READ_FIELDS}
+            for f in READ_FIELDS:
+                if f in ev:
+                    e[f] = ev[f]
+            if a.get("role") == before["role"] and ev.get("role"):
+                a["role"] = ev["role"]              # the application's role came from this email's old reading
+            counts["updated"] += int(before != {f: e.get(f) for f in READ_FIELDS})
+            kept.append(e)
+        a["events"] = sorted(kept, key=_event_order)
+    d["apps"] = [a for a in d["apps"] if a["events"] or a.get("manual") or a.get("note")]
+    counts["added"] = ingest_items(d, [it for it in items if it.get("key") in keys]) - counts["moved"]
+    return counts
 
 
 def drop_seed_events(d, accounts):

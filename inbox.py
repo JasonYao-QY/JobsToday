@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """The inbox: what the mail scan found (inbox.json), how a new scan merges into it, and views over it.
 
-Public: load_inbox, save_inbox, merge_inbox, inbox_visible, inbox_counts, inbox_summary, assessment_deadlines,
-KIND_LABEL (and INBOX_FILE). Items are keyed by message key; a rescan keeps each item's id and status.
+Public: load_inbox, save_inbox, merge_inbox, resolve_windows, inbox_visible, inbox_counts, inbox_summary,
+assessment_deadlines, KIND_LABEL (and INBOX_FILE). Items are keyed by message key; a rescan keeps each item's id
+and status.
 """
 
 import datetime as dt
@@ -10,17 +11,17 @@ import os
 
 from store import APP_DIR, load_json, save_json
 from textutil import plural
-from timeutil import now, to_date
-from tracker import company_key, same_company
+from timeutil import fmt_when, now, to_date
+from tracker import same_company
 
-__all__ = ["INBOX_FILE", "KIND_LABEL", "load_inbox", "save_inbox", "merge_inbox", "inbox_visible", "inbox_counts",
-           "inbox_summary", "assessment_deadlines", "event_deadlines"]
+__all__ = ["INBOX_FILE", "KIND_LABEL", "load_inbox", "save_inbox", "merge_inbox", "resolve_windows",
+           "inbox_visible", "inbox_counts", "inbox_summary", "assessment_deadlines", "event_deadlines"]
 
 
 INBOX_FILE = os.path.join(APP_DIR, "inbox.json")
 
 
-KIND_LABEL = {"offer": "OFFER", "interview": "INTVW", "oa": "OA", "oa_done": "OA ✓",
+KIND_LABEL = {"offer": "OFFER", "interview": "INTVW", "oa": "OA", "oa_done": "OA ✓", "oa_expired": "EXPIRED",
               "important": "NOTE", "rejection": "REJ", "applied": "APPLD", "event": "EVENT"}
 
 
@@ -96,14 +97,78 @@ def inbox_summary(inbox):
     return " · ".join(parts) + " (30d)"
 
 
+def _when(i):
+    """When a mail was sent: its full send time when the scan kept it, else its day."""
+    return i.get("sent") or i.get("date", "")
+
+
+def _sent_dt(i):
+    try:
+        d = dt.datetime.fromisoformat((i.get("sent") or "").replace("Z", "+00:00"))
+        return d if d.tzinfo else d.astimezone()
+    except ValueError:
+        try:
+            return dt.datetime.combine(to_date(i.get("date", "")), dt.time(12, 0)).astimezone()
+        except (TypeError, ValueError):
+            return None
+
+
+def _window_end(start, n, unit):
+    unit = (unit or "day").lower()
+    if unit.startswith(("business", "working")):
+        d = start
+        while n > 0:
+            d += dt.timedelta(days=1)
+            if d.weekday() < 5:
+                n -= 1
+        return d
+    if unit.startswith(("hour", "hr")):
+        return start + dt.timedelta(hours=n)
+    if unit.startswith("week"):
+        return start + dt.timedelta(days=7 * n)
+    return start + dt.timedelta(days=n)
+
+
+def resolve_windows(items):
+    """Recount the deadlines a mail gave as a window from the application ("complete it within 7 days from the
+    time of application"): from the first mail from that company in the month before it, which is the
+    application's confirmation or the invite that came with it. A reminder that repeats the rule then lands
+    on the same deadline as the invite instead of a later one. Changes the items in place."""
+    for i in items:
+        window = i.get("due_window")
+        if i.get("due_from") != "application" or not window:
+            continue
+        mine = _sent_dt(i)
+        if mine is None:
+            continue
+        earlier = [j for j in items if j is not i and same_company(j.get("company") or "", i.get("company") or "")
+                   and _sent_dt(j) is not None and dt.timedelta(0) <= mine - _sent_dt(j) <= dt.timedelta(days=30)]
+        if not earlier:
+            continue
+        start = min(_sent_dt(j) for j in earlier)
+        due = _window_end(start, int(window[0]), window[1]).astimezone().strftime("%Y-%m-%d %H:%M")
+        if due != i.get("due"):
+            i["due"] = due
+            kept = [p for p in (i.get("detail") or "").split(" · ") if p and not p.startswith("closes ")]
+            i["detail"] = " · ".join(kept + ["closes " + fmt_when(due)])
+
+
 def _same_assessment(a, b):
     """Are these two open assessments at one company the same one, seen twice?
 
-    When both name a closing day, that day decides: a reminder points at the same day however long after
-    the invite it arrives, and two different closing days are two different assessments however close
-    together the mails are. With no day to go on, fall back to the mails arriving within a few days, which
-    is the invite-plus-platform-mail pair.
+    A different platform is a different assessment (a firm may send a dataset test on one platform and then
+    a reasoning test on another). Otherwise they are one when the later mail is a reminder (a reminder points
+    at the assessment it reminds of, whatever date it states; it can only be one sent before it, so a reminder
+    never swallows an assessment that arrives after it or one sent the same moment), when both name the same
+    closing day, or, with no day to go on, when the mails arrive within a few days of each other (the invite
+    and the platform's own mail).
     """
+    pa, pb = a.get("platform") or "", b.get("platform") or ""
+    if pa and pb and pa != pb:
+        return False
+    later = a if _when(a) > _when(b) else b if _when(b) > _when(a) else None
+    if later is not None and "reminder" in (later.get("title") or "").lower():
+        return abs((to_date(a["date"]) - to_date(b["date"])).days) <= 14
     da, db = (a.get("due") or "")[:10], (b.get("due") or "")[:10]
     if da and db:
         return da == db
@@ -119,40 +184,51 @@ def merge_inbox(inbox, found, accounts, errors, scanned_ok=()):
         old = by_key.get(f["key"])
         if old:
             f["id"] = old["id"]
-            f["status"] = old.get("status", f["status"])
-            if old.get("kind") == "oa" and f["kind"] == "oa" and old.get("status") == "done":
-                f["status"] = "done"
+            # A message read again keeps what was done to its row (marked done, hidden), unless it now reads
+            # as another kind of event, an "interview" that was a confirmation: then only hidden carries over.
+            if old.get("kind") == f["kind"] or old.get("status") == "hidden":
+                f["status"] = old.get("status", f["status"])
         by_key[f["key"]] = f
     items = list(by_key.values())
-    # An OA is done once the platform confirmed a submission for that company. The invite and the
-    # confirmation seldom spell the company the same way ("Initechcapital" / "Initech Capital", "IMC Trading" /
-    # "IMC"), so this asks the tracker's matcher rather than comparing strings, which left finished
-    # assessments open forever.
-    done_cos = [c for c in ((i.get("company") or "") for i in items if i.get("kind") == "oa_done") if c]
+    resolve_windows(items)
+    # An OA is done once the platform confirmed a submission for that company, after the invite. The invite
+    # and the confirmation seldom spell the company the same way ("Initechcapital" / "Initech Capital",
+    # "Globex Trading" / "Globex"), so this asks the tracker's matcher rather than comparing strings, which left
+    # finished assessments open forever. An invite sent after the confirmation is a new assessment and stays
+    # open.
+    for kind, status, note in (("oa_done", "done", ""), ("oa_expired", "done", "expired")):
+        closers = [i for i in items if i.get("kind") == kind and i.get("company")]
+        for i in items:
+            if i.get("kind") != "oa" or i.get("status") != "open":
+                continue
+            mine = i.get("company") or ""
+            if mine and any(same_company(mine, c["company"]) and _when(i) <= _when(c) for c in closers):
+                i["status"] = status
+                if note and note not in (i.get("detail") or ""):
+                    i["detail"] = " · ".join(p for p in (i.get("detail"), note) if p)
     for i in items:
-        if i.get("kind") != "oa" or i.get("status") != "open":
-            continue
-        mine = i.get("company") or ""
-        if mine and any(same_company(mine, c) for c in done_cos):
-            i["status"] = "done"
-    # collapse duplicate open OAs for one company: the invite and the platform mail arrive within a few
-    # days of each other, and a reminder about the same assessment arrives whenever the platform feels
-    # like it but points at the same closing day. Without the second rule a last-day reminder becomes a
-    # second row that contradicts the first.
-    items.sort(key=lambda i: (i.get("date", ""), 1 if i.get("due") else 0, 1 if i.get("platform") else 0))
-    seen = {}
+        if i.get("kind") == "oa_expired" and i.get("status") == "open":
+            i["status"] = "hidden"            # it has done its job: the assessment it ended now says so
+    # Collapse duplicate open OAs for one company: the invite and the platform mail arrive within a few
+    # days of each other, and a reminder about the same assessment arrives whenever the platform feels like
+    # it. One row stays, the latest mail's, with its deadline (newer information about the same assessment),
+    # or an earlier mail's when the latest states none.
+    items.sort(key=lambda i: (_when(i), 1 if i.get("due") else 0, 1 if i.get("platform") else 0))
     keep = []
+    open_oas = []
     for i in reversed(items):
         if i.get("kind") == "oa" and i.get("status") != "hidden":
-            k = company_key(i.get("company") or "")      # same matcher as the done rule above
-            prev = seen.get(k)
-            if prev is not None and _same_assessment(prev, i):
+            prev = next((p for p in open_oas if same_company(p.get("company") or "", i.get("company") or "")
+                         and _same_assessment(p, i)), None)
+            if prev is not None:
                 if not prev.get("due") and i.get("due"):
                     prev["due"], prev["detail"], prev["mins"] = i["due"], i["detail"], i.get("mins")
                 if not prev.get("platform") and i.get("platform"):
                     prev["platform"] = i["platform"]
+                if i.get("status") == "done":
+                    prev["status"] = "done"
                 continue
-            seen[k] = i
+            open_oas.append(i)
         keep.append(i)
     cutoff = (dt.date.today() - dt.timedelta(days=90)).isoformat()
     keep = [i for i in keep if i.get("date", "") >= cutoff]

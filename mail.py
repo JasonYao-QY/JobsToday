@@ -19,6 +19,7 @@ import datetime as dt
 import html as htmlmod
 import os
 import re
+import shutil
 import ssl
 import subprocess
 import urllib.parse
@@ -130,9 +131,12 @@ def remove_account(email):
 SKIP_DOMAINS = ("linkedin.com", "indeed.com", "glassdoor", "simplify.jobs", "levels.fyi", "wellfound", "angel.co",
                 "github.com", "piazza.com", "instructure.com", "medium.com", "substack", "ziprecruiter", "monster.com",
                 "dice.com", "builtin.com", "hired.com", "ripplematch", "wayup.com", "jobright", "joinhandshake",
-                "candidate.fyi", "devlog.to", "codedrill.com", "rentcafe", "calendar-notification", "paypal.com", "venmo",
-                "uber.com", "doordash", "spotify", "netflix", "youtube", "facebookmail", "instagram", "twitter",
-                "discord", "steampowered", "epicgames", "riotgames")
+                "candidate.fyi", "devlog.to", "codedrill.com", "rentcafe", "calendar-notification", "paypal.com",
+                "venmo", "youtube", "facebookmail", "instagram", "twitter", "steampowered")
+
+# Companies he applies to that also send him everyday mail (receipts, newsletters, game news). Their mail is
+# read, but only a job event counts: an "Action required" about a subscription is not his to-do.
+CONSUMER_DOMAINS = ("uber.com", "doordash", "spotify", "netflix", "discord", "epicgames", "riotgames")
 
 
 PLATFORM_DOMAINS = {"hackerrank": "HackerRank", "codesignal": "CodeSignal", "codility": "Codility",
@@ -165,7 +169,11 @@ REJECT_STRONG = ["not moving forward", "not be moving forward", "won't be moving
                  "no longer under consideration", "not a match", "not the right fit", "will not be progressing",
                  "not progressing", "unsuccessful", "not successful", "not chosen", "didn't work out",
                  "did not work out", "not be able to move forward", "closed the position", "filled the position",
-                 "not selected for further", "no longer being considered", "decided not to proceed"]
+                 "not selected for further", "no longer being considered", "decided not to proceed",
+                 "role has been filled", "has been recently filled", "position was filled", "not to progress",
+                 "no longer looking for candidates", "not a sufficient match", "was not a sufficient match",
+                 "there was a sufficient match", "pursue other applicants", "other applicants who",
+                 "other applicants whose", "not to move you forward", "decided to pursue other"]
 
 
 REJECT_WEAK = ["unfortunately", "after careful consideration", "after careful review", "after carefully reviewing",
@@ -180,14 +188,26 @@ OFFER_PHRASES = ["offer letter", "pleased to offer", "excited to offer", "deligh
                  "thrilled to offer", "happy to offer you"]
 
 
+# Matched as whole phrases (word boundaries at both ends), so "speak with you" is not found in "speak with
+# your recruiter", and "Co-Op - On-site" in a role title is not an onsite interview.
 INTERVIEW_PHRASES = ["interview invitation", "invitation to interview", "invite you to interview",
                      "invite you to an interview", "invited to interview", "schedule your interview",
                      "schedule an interview", "schedule a time", "schedule time", "schedule a call", "phone screen",
                      "phone interview", "video interview", "virtual interview", "technical interview",
-                     "technical screen", "first round", "next round", "final round", "onsite", "on-site", "superday",
-                     "super day", "your availability", "calendly.com", "book a time", "pick a time", "meet with",
-                     "chat with you", "speak with you", "talk with you", "love to connect", "set up a time",
-                     "recruiter screen", "coffee chat", "hiring manager would like", "conversation with"]
+                     "technical screen", "first round", "next round", "final round", "onsite interview",
+                     "on-site interview", "virtual onsite", "superday", "super day", "your availability",
+                     "calendly.com", "book a time", "pick a time", "meet with", "chat with you", "speak with you",
+                     "talk with you", "love to connect", "set up a time", "recruiter screen", "coffee chat",
+                     "hiring manager would like", "conversation with", "you are scheduled", "you're scheduled",
+                     "interview confirmation", "interview is scheduled", "interview has been scheduled",
+                     "screening questions", "pre-screen", "prescreen", "please reply with your answers",
+                     "select a time"]
+
+# An interview nobody is on the other end of is an assessment (the labeling guide: HireVue, one-way video,
+# an AI interviewer). Checked before the interview phrases.
+ONE_WAY_INTERVIEW = ["ai interview", "ai interviewer", "one-way video", "one way video", "one-way interview",
+                     "on-demand interview", "on demand interview", "record your answers", "record your responses",
+                     "recorded interview", "asynchronous interview", "video assessment", "pre-recorded"]
 
 
 INTERVIEW_NOT = ("assessment", "feedback", "tips", "prep", "guide", "survey", "how to", "questions to ask",
@@ -201,9 +221,27 @@ OA_WORDS = ["assessment", "coding challenge", "coding test", "online test", "tak
 
 OA_DONE = ["thanks for taking", "thank you for completing", "thanks for completing", "submission confirmation",
            "successfully submitted", "we've received your submission", "we have received your submission",
-           "has been submitted", "you have completed", "completed the assessment", "assessment completed",
-           "assessments completed", "received everything successfully", "test has been submitted",
-           "sent your submission", "your submission has been"]
+           "has been submitted", "you have completed", "you've completed", "completed the assessment",
+           "assessment completed", "assessments completed", "received everything successfully",
+           "test has been submitted", "sent your submission", "your submission has been", "finished the assessment",
+           "taking the time to complete", "assessment completion"]
+
+# An assessment link that ran out. It closes the assessment it belongs to; it is not a new one.
+OA_EXPIRED = re.compile(r"(?:request|invitation|invite|assessment|test|link|challenge)\b[^.\n]{0,60}\bhas expired"
+                        r"|\bhas expired\b[^.\n]{0,40}\b(?:assessment|test|challenge)"
+                        r"|\bexpired (?:assessment|test|invitation)")
+
+# Mail about job hunting that is none of the events: a reminder to finish an application never sent, a check
+# that the address is his, a survey, a job alert, an event, a cap on applications.
+NOT_AN_EVENT = ["saved as a draft", "not quite finished", "is still incomplete", "incomplete job application",
+                "incomplete application", "hasn't been submitted", "has not been submitted", "not been submitted yet",
+                "finish your application", "complete your application", "complete your submission",
+                "partial application", "verify your email", "email verification", "verify your identity",
+                "confirm your email address", "verification code", "activate your account", "candidate account",
+                "candidate experience", "take two minutes to tell us", "this survey", "a short survey",
+                "reached the maximum number of applications", "job alert", "is a match!", "this job is a match",
+                "jobs you may", "recommended jobs", "equal employment opportunity form", "eeo survey",
+                "consent form", "we're hosting", "we are hosting", "register here", "code-a-thon", "hackathon"]
 
 
 APPLIED_PHRASES = ["thank you for applying", "thanks for applying", "thank you for your application",
@@ -216,7 +254,9 @@ APPLIED_PHRASES = ["thank you for applying", "thanks for applying", "thank you f
                    "for applying", "time to apply", "officially applied", "submitting your application",
                    "submitted your application", "received your submission", "received your resume",
                    "your application to", "your application for", "application is in", "expressing interest",
-                   "expressing your interest"]
+                   "expressing your interest", "business process: job application",
+                   "excited to review your application", "application is still under consideration",
+                   "submitted successfully"]
 
 
 APPLIED_WEAK = ("thank you for your interest in", "thanks for your interest in", "thanks again for your interest",
@@ -264,10 +304,18 @@ def platform_words(text):
     return ""
 
 
+def _phrase_re(phrases):
+    return re.compile(r"(?<![\w-])(?:%s)(?![\w-])" % "|".join(re.escape(p) for p in phrases))
+
+
+_INTERVIEW_RE = _phrase_re(INTERVIEW_PHRASES)
+_ONE_WAY_RE = _phrase_re(ONE_WAY_INTERVIEW)
+
+
 def is_interview(subj, head):
     if "interview" in subj and not any(w in subj for w in INTERVIEW_NOT):
         return True
-    return any(p in subj or p in head for p in INTERVIEW_PHRASES)
+    return any(_INTERVIEW_RE.search(s) for s in _live_sentences(subj + "\n" + head))
 
 
 CONDITIONAL = ("if ", "should ", "unless ", "whether ", "in case ", "when ", "once ")
@@ -289,10 +337,65 @@ def phrase_hits(phrases, text):
     return n
 
 
+# A sentence about what may happen later rather than what is asked of him now: "If your resume passes the
+# review, the next step will be a HackerRank assessment", "You will receive a separate email", "candidates who
+# move forward". An application confirmation is full of these, and they are not invitations.
+_FUTURE = re.compile(r"\b(?:if|once|unless|whether|should you|in case|may|might|candidates who|those who|"
+                     r"applicants who|will receive|you'll receive|can expect|expect to|will be sent|will be notified|"
+                     r"will be in touch|will reach out|would include|could include|will include|typically|"
+                     r"after you|upon completion|when you)\b")
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
+_BULLET = re.compile(r"^\s*(?:[*\-\u2022\u25cf]|\d{1,2}[.)])\s*")
+
+
+def _live_sentences(text):
+    """The sentences of `text` that ask or tell him something now: not conditional or future ones, and not
+    the bullet lines under a conditional lead-in ("If you are selected, here is what to expect:")."""
+    out, under_condition = [], False
+    for sentence in _SENTENCE_SPLIT.split(text):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if _BULLET.match(sentence):
+            if under_condition:
+                continue
+        else:
+            under_condition = False
+        if _FUTURE.search(sentence):
+            under_condition = sentence.rstrip().endswith(":")
+            continue
+        out.append(sentence)
+    return out
+
+
+_OA_ASK = re.compile(r"\b(?:invite|invites|invited|invitation|complete|take|start|begin|link|within|deadline|expires?|"
+                     r"please|click|next step|next stage|first step|submit)\b")
+
+
+def is_assessment(text):
+    """True when a live sentence (see _live_sentences) asks him to take an assessment."""
+    for sentence in _live_sentences(text):
+        if any(w in sentence for w in OA_WORDS) and _OA_ASK.search(sentence):
+            return True
+    return False
+
+
+def _norm(text):
+    return (text or "").lower().replace("\u2019", "'").replace("\u2018", "'")
+
+
 def classify(hd, body):
-    """-> (kind or None, platform)"""
-    subj = hd["subject"].lower()
-    head = body[:900].lower()
+    """-> (kind or None, platform). kind: applied, oa, oa_done, oa_expired, interview, rejection, offer or
+    important; None for mail that is none of them.
+
+    The order matters and is the point of the function: a rejection beats everything; an assessment that
+    is done beats one that is open; an assessment with nobody on the other end (one-way video, an AI
+    interviewer) is an assessment, not an interview. Invitations count only in sentences that ask him
+    something now, so an application confirmation that describes the steps that may follow is still a
+    confirmation."""
+    subj = _norm(hd["subject"])
+    head = _norm(body[:900])
+    lead = _norm(body[:3000])
     both = subj + " \n " + head
     dom = hd["from_addr"].split("@")[-1]
     name = hd["from_name"].lower()
@@ -301,8 +404,10 @@ def classify(hd, body):
     if any(w in subj for w in CODE_WORDS):
         return None, ""
     platform = platform_of(dom, name, subj)
+    if OA_EXPIRED.search(subj) or OA_EXPIRED.search(head):
+        return "oa_expired", platform or platform_words(both)
     if platform and any(k in dom or k in name for k in PLATFORM_DOMAINS):
-        if any(p in both for p in OA_DONE):
+        if phrase_hits(OA_DONE, both):
             return "oa_done", platform
         return "oa", platform
     if job_context(both):
@@ -310,23 +415,46 @@ def classify(hd, body):
             return "rejection", ""
         if any(p in both for p in OFFER_PHRASES):
             return "offer", ""
+        if any(p in subj for p in NOT_AN_EVENT):
+            return None, ""
+        if _ONE_WAY_RE.search(both):
+            return "oa", platform or platform_words(both)
+        # An interview request beats a "thanks for completing the assessment" in the same mail: the
+        # thank-you is how the invitation to the next round opens.
         if is_interview(subj, head):
             return "interview", ""
-        if any(p in both for p in OA_DONE) and any(w in both for w in OA_WORDS):
+        if phrase_hits(OA_DONE, both) and any(w in both for w in OA_WORDS):
             return "oa_done", platform or platform_words(both)
-        if any(w in subj for w in OA_WORDS) or (
-                any(w in head for w in OA_WORDS) and any(w in head for w in ("invite", "complete", "next step", "please take", "next stage"))):
+        if any(w in subj for w in OA_WORDS) \
+                and ("reminder" in subj or not _application_ack(subj, head) or is_assessment(lead)):
             return "oa", platform or platform_words(both)
+        if is_assessment(subj + "\n" + lead):
+            return "oa", platform or platform_words(both)
+        # What the mail is about is said at the top. A survey or a job alert mentioned in the footer of an
+        # application confirmation does not make the confirmation a survey.
+        if any(p in head[:500] for p in NOT_AN_EVENT):
+            return None, ""
         hits = [p for p in APPLIED_PHRASES if p in both]
         if hits and any(w in both for w in JOB_EVIDENCE) \
                 and not (hd.get("unsub") and all(p in APPLIED_WEAK for p in hits)):
             return "applied", ""
-    if not hd.get("unsub") and any(p in subj for p in IMPORTANT_SUBJECT):
+    if not hd.get("unsub") and any(p in subj for p in IMPORTANT_SUBJECT) \
+            and not any(d in dom for d in CONSUMER_DOMAINS):
         return "important", ""
     return None, ""
 
 
-GENERIC_NAME_WORDS = {"recruiting", "recruitment", "recruiter", "recruiters", "careers", "career", "talent",
+def _application_ack(subj, head):
+    """Does this read as an application confirmation? Then an assessment named in it is one that may
+    follow, unless a live sentence asks him to take it."""
+    return any(p in subj or p in head[:400] for p in ("thank you for applying", "thanks for applying",
+                                                       "thank you for your application", "application received",
+                                                       "received your application", "for applying to"))
+
+
+GENERIC_NAME_WORDS = {"sr", "jr", "senior", "coordinator", "manager", "specialist", "partner", "director", "head",
+                      "video", "phone", "virtual", "zoom", "call",
+                      "recruiting", "recruitment", "recruiter", "recruiters", "careers", "career", "talent",
                       "acquisition", "team", "hr", "people", "hiring", "jobs", "campus", "university", "notifications",
                       "notification", "noreply", "no-reply", "do-not-reply", "donotreply", "support", "info", "admin",
                       "via", "global", "north", "america", "americas", "early", "early-careers", "assessments",
@@ -336,7 +464,8 @@ GENERIC_NAME_WORDS = {"recruiting", "recruitment", "recruiter", "recruiters", "c
 CONNECTOR_WORDS = {"the", "of", "and", "&", "at", "for", "to", "in", "on", "a", "an"}
 
 
-ROLE_WORDS = {"software", "engineer", "engineers", "engineering", "intern", "interns", "internship", "internships",
+ROLE_WORDS = {"qr", "qs", "qd", "qst", "qrst", "software", "engineer", "engineers", "engineering", "intern", "interns",
+              "internship", "internships",
               "summer", "quant", "quantitative", "coding", "assessment", "assessments", "data", "product", "program",
               "programme", "your", "this", "please", "thank", "thanks", "hi", "hello", "dear", "online", "technical",
               "interview", "application", "applications", "position", "role", "team", "candidate", "recruiting",
@@ -358,9 +487,11 @@ PLACE_WORDS = {"york", "chicago", "san", "francisco", "seattle", "austin", "bost
 
 
 def tidy_company(s):
+    s = re.split(r"(?<=[a-z]{2})[.!?]\s", s)[0]       # "Initech. As part of..." is "Initech"; "N.W. Bank" stays
     s = re.sub(r"[^\w&'’.\- ]", " ", s)
     s = re.sub(r"\s+", " ", s).strip(" -–—|:,.!")
     s = re.sub(r"^(?:the)\s+", "", s, flags=re.I)
+    s = re.sub(r"(?:'s|’s)$", "", s)
     words = []
     for w in s.split():
         lw = w.lower().strip("!.,")
@@ -372,7 +503,13 @@ def tidy_company(s):
     return " ".join(words).strip(" -–—|:,.!")[:32]
 
 
-def plausible_company(s):
+# Words that are never a company: a requisition number, a mail-system word, one of the platform names.
+_NOT_A_COMPANY = re.compile(r"^(?:[A-Z]{1,4}-?\d{4,}|R\d{4,}|\d+|oa|completed?|screening|subject|applied|update|"
+                            r"artificial intelligence|supply chain|co-op|coop|internship program|early careers?|"
+                            r"hiring team|next steps?)$", re.I)
+
+
+def plausible_company(s, me=()):
     if not s or len(s) < 2:
         return False
     w = [x.lower().strip("!.,") for x in s.split()]
@@ -380,40 +517,105 @@ def plausible_company(s):
         return False  # ("Chicago Trading Company" is a company; "Chicago SWE" isn't)
     if all(x in ROLE_WORDS or x in GENERIC_NAME_WORDS or x in CONNECTOR_WORDS for x in w):
         return False
-    if "@" in s or "http" in s.lower() or re.fullmatch(r"[\d\W]+", s):
+    if "@" in s or "http" in s.lower() or re.fullmatch(r"[\d\W]+", s) or _NOT_A_COMPANY.match(s.strip()):
         return False
+    parts = set(re.split(r"[\s\-.]+", s.lower()))
+    if any(k in parts or (" " in k and k in s.lower()) for k in PLATFORM_NAMES):
+        return False  # the platform that sent it, not the employer
+    if me and w[0] in me:
+        return False  # his own name ("Ada Lovelace - Data Scientist Intern", were he Ada)
     return True
 
 
-CAP = r"[A-Z][\w&'’.\-]*"
+# A word that can start a company name: a capital ("Acme"), a digit inside a name ("23andMe", "3M"), or a
+# lower-case letter before a capital or a hyphen ("eBay", "x-Labs").
+CAP = r"(?:[A-Z]|[0-9](?=[\w\-]*[A-Za-z])|[a-z](?=-?[A-Z]))[\w&'’.\-]*"
 
 
 COMPANY_SUBJECT_PATTERNS = [
     r"^(.+?)\s+invites? you",
+    r"^(.+?)\s+invited you",
+    r"[Rr]equest from\s+(.+?)\s+has expired",
+    r"\|\s*(" + CAP + r"(?:\s+" + CAP + r"){0,3})\s*$",
+    r"(?:[Aa]ssessment|[Cc]hallenge|[Tt]est) for\s+(?:the\s+)?(" + CAP + r"(?:\s+(?:" + CAP + r"|of|and|&)){0,3})\s*$",
+    r"^(" + CAP + r"(?:\s+" + CAP + r"){0,2})\s+(?:[Ss]ubmission|[Ii]nteractive|[Ii]nvitation)",
+    r"(?:[Aa]ssessment [Cc]ompleted|[Cc]ompleted)\s*:\s*(.+?)\s+[Aa]ssessment",
+    r"[Tt]hanks? for taking the (?:\d{4}(?:-\d{4})? )?(?:US |U\.S\. )?(" + CAP + r"(?:\s+" + CAP + r"){0,2})\s+"
+    r"(?:Quant\w*|Coding|Online|Technical|Software|Assessment)",
     r"[Nn]ext [Ss]teps?\s+(?:with|at|for)\s+([^:|–\-]+?)(?:\s*[:|–\-]|$)",
     r"[Uu]pdate from\s+(.+)$",
     r"[Tt]hank you from\s+(.+)$",
     r"^(" + CAP + r"(?:\s+" + CAP + r"){0,3})\s*[|:]",
     r"(?:[Aa]pplying (?:to|at|for)|[Aa]pplication (?:to|at|with|for)|[Ii]nterest in|[Jj]oining|[Pp]osition at|"
-    r"[Rr]ole at|[Ii]ntern(?:ship)? at|[Ii]nvit(?:e|ation) to(?: take| complete)?|\bat|\bwith)\s+(?:the\s+)?"
+    r"[Rr]ole at|[Ii]ntern(?:ship)? at|[Ii]nvit(?:e|ation) to(?: take| complete)?|\bat|\bwith)\s+(?:the\s+|your\s+)?"
     r"(" + CAP + r"(?:\s+(?:" + CAP + r"|of|and|&)){0,3})",
     r"^(" + CAP + r"(?:\s+" + CAP + r"){0,2})\s+(?:[Aa]pplication|[Cc]oding|[Oo]nline|[Ee]vent|[Aa]ssessments?|"
     r"[Ii]nterview|[Cc]areers|[Rr]ecruiting|[Tt]alent)",
 ]
 
 
+# Words in a company name are separated by spaces on one line ([ \t]), never by a line break: "Jordan Lee" on
+# one line and "Sr. Recruiting Coordinator" on the next is a person.
+_W = r"[ \t]+"
 COMPANY_BODY_PATTERNS = [
-    r"(?:interest in|applying to|applying for|application (?:to|with|at|for)|invited by|on behalf of|joining|join|"
-    r"position (?:at|with|here at)|role (?:at|with|here at)|team at|here at|career with|careers at|opportunity at|"
-    r"opportunities at|internship at|considering|submission to|submitted to|candidacy (?:at|with)|for)\s+"
-    r"(?:a\s+(?:career|role|position)\s+(?:with|at)\s+)?(?:the\s+)?(" + CAP + r"(?:\s+(?:" + CAP + r"|of|and|&)){0,3})",
+    r"(?:interest in|interest with|applying to|applying for|application (?:to|with|at|for)|invited by|on behalf of|"
+    r"joining|join|position (?:at|with|here at)|role (?:at|with|here at)|team at|here at|career with|careers at|"
+    r"opportunity at|opportunities at|internship at|considering|submission to|submitted to|sent your submission to|"
+    r"candidacy (?:at|with)|process with|(?i:programs? at|talent at|recruiting at)|from|for)" + _W +
+    r"(?:a" + _W + r"(?:career|role|position)" + _W + r"(?:with|at)" + _W + r")?(?:the" + _W + r")?(" + CAP +
+    r"(?:" + _W + r"(?:" + CAP + r"|of|and|&)){0,3})",
+    r"\b(" + CAP + r"(?:" + _W + CAP + r"){0,2})'s" + _W + r"(?:[\w.\-]+" + _W + r"){0,3}"
+    r"(?:assessment|challenge|test|interview|internship|team|program)",
+    r"(?:^|[,.] ?)[ \t]*(" + CAP + r"(?:" + _W + CAP + r"){0,2})" + _W +
+    r"(?:Talent (?:Team|Acquisition)|Recruiting(?: Team)?|Recruitment(?: Team)?|Campus Recruiting|"
+    r"University (?:Recruiting|Programs|Talent)|Early Careers?(?: Team)?)",
 ]
 
 
 ADDRESS_LIKE = re.compile(r"\S@\S+\.\w")
 
+# Platform and ATS names, as they appear in display names, subjects and domains. Never the employer.
+PLATFORM_NAMES = ("hackerrank", "codesignal", "codility", "criteria", "criteriacorp", "canditech", "hirevue",
+                  "modernhire", "karat", "coderpad", "testgorilla", "pymetrics", "codingame", "byteboard", "glider",
+                  "harver", "hackerearth", "coderbyte", "alooba", "vervoe", "amplifyme", "speak_", "outpost",
+                  "greenhouse", "workday", "myworkday", "icims", "ashby", "lever", "smartrecruiters", "jobvite",
+                  "taleo", "workable", "workablemail", "successfactors", "avature", "eightfold", "phenom",
+                  "servicenow", "service-now", "oracle cloud", "hrsurveys", "qualtrics")
 
-def company_from(hd, body, platform=""):
+# Mail services and platforms whose domain says nothing about the employer.
+SERVICE_DOMAINS = ("greenhouse-mail.io", "greenhouse.io", "hackerrankforwork.com", "hackerrank.com", "codesignal.com",
+                   "criteriacorp.com", "ondemandassessment.com", "amplifyme.com", "glider.ai", "canditech.io",
+                   "ashbyhq.com", "lever.co", "hire.lever.co", "icims.com", "smartrecruiters.com",
+                   "workablemail.com", "myworkday.com", "workday.com", "oracle.com", "oraclecloud.com", "avature.net",
+                   "successfactors.com", "eightfold.ai", "service-now.com", "servicenow.com", "jobvite.com",
+                   "hirevue.com", "modernhire.com", "qualtrics.com", "feishu.cn", "speak.com", "outpost.co",
+                   "sendgrid.net", "mailgun.org", "amazonses.com")
+
+# An employer whose mail comes from a domain or short name that is not its name.
+DOMAIN_COMPANY = {"mlp.com": "Millennium Management", "gm.com": "General Motors", "sig.com":
+                  "Susquehanna International Group", "fisglobal.com": "FIS", "spglobal.com": "S&P Global"}
+
+
+def _greeted(body):
+    """The first name the mail greets him by ("Hi Ada,", "Hello Ada Lovelace,"), lowercased, or ""."""
+    m = re.search(r"^\W*(?i:hi|hello|dear|hey)\W+([A-Z][a-z]+)", body or "", re.M)
+    return m.group(1).lower() if m else ""
+
+
+def _tenant(local):
+    """A Workday or iCIMS tenant name as an employer: "myinitechhr" -> "Initech", "acme" -> "ACME"."""
+    c = re.split(r"[.+_]", local)[0]
+    c = re.sub(r"^my(?=\w{3})", "", c)
+    c = re.sub(r"(?<=\w{3})(?:hr|careers|jobs|talent|recruiting)$", "", c)
+    return c.upper() if len(c) <= 4 else c.capitalize()
+
+
+def _company_how(hd, body, platform=""):
+    """(company, how) for one message. how: "name" (the sender's display name), "subject", "body",
+    "workday" (the tenant in a Workday sender address), "domain" (the sender's domain: weak), "platform"
+    (nothing better than the platform's own name: weak)."""
+    import env
+    me = tuple(t for t in [_greeted(body)] + list(env.name_tokens()) if t)
     # Some senders put the address in the display name. tidy_company drops the "@" and what is left reads
     # like a company ("recruitment initechcapital.com"), so it would win over the subject, the body and the
     # domain -- and then match nothing else that names the same company.
@@ -421,40 +623,60 @@ def company_from(hd, body, platform=""):
     name = "" if ADDRESS_LIKE.search(raw_name) else tidy_company(raw_name)
     dom = hd["from_addr"].split("@")[-1]
     local = hd["from_addr"].split("@")[0]
-    if name and plausible_company(name) and not any(k in name.lower() for k in ATS_WORDS) \
+    if name and plausible_company(name, me) and not any(k in name.lower() for k in ATS_WORDS) \
             and not any(k in name.lower() for k in ("no-reply", "noreply", "do not reply", "notification")):
-        return name
+        return tracker.canonical_company(name), "name"
 
     def from_subject():
         for pat in COMPANY_SUBJECT_PATTERNS:
             for m in re.finditer(pat, hd["subject"]):
                 c = tidy_company(m.group(1))
-                if plausible_company(c):
+                if plausible_company(c, me):
                     return c
+
+    head = (body or "")[:1500].replace("**", "")      # "We've sent your submission to **Initech**."
+    # The signature often names the team ("Early Talent Programs at Initech", "Regards, Initech Campus
+    # Recruiting Team") when nothing above it names the employer; it is read only after the top.
+    tail = (body or "")[1500:][-800:].replace("**", "")
 
     def from_body():
-        for pat in COMPANY_BODY_PATTERNS:
-            for m in re.finditer(pat, body[:1500]):
-                c = tidy_company(m.group(1))
-                if plausible_company(c):
-                    return c
+        for text in (head, tail):
+            for pat in COMPANY_BODY_PATTERNS:
+                for m in re.finditer(pat, text, re.M):
+                    c = tidy_company(m.group(1))
+                    if plausible_company(c, me):
+                        return c
 
     # platform mail (HackerRank, Criteria…) names the company in the body more reliably than in the subject
-    for fn in ((from_body, from_subject) if platform else (from_subject, from_body)):
+    for how, fn in ((("body", from_body), ("subject", from_subject)) if platform
+                    else (("subject", from_subject), ("body", from_body))):
         c = fn()
         if c:
-            return c
-    if "workday" in dom:
-        c = re.split(r"[.+_-]", local)[0]
-        if c and c.lower() not in ("noreply", "no", "donotreply", "myworkday", "workday"):
-            return c.upper() if len(c) <= 4 else c.capitalize()
-    if name and plausible_company(name):
-        return name
+            return tracker.canonical_company(c), how
+    if "workday" in dom or "icims.com" in dom:        # "myinitechhr@myworkday.com", "acme+email+...@talent.icims.com"
+        c = _tenant(local)
+        if c and c.lower() not in ("noreply", "no", "donotreply", "workday", "do-not-reply"):
+            return tracker.canonical_company(c), "workday"
+    if name and plausible_company(name, me):
+        return tracker.canonical_company(name), "name"
+    for d, c in DOMAIN_COMPANY.items():
+        if dom == d or dom.endswith("." + d):
+            return c, "domain"
     parts = dom.split(".")
     root = parts[-2] if len(parts) >= 2 else dom
     if len(parts) >= 3 and parts[-2] in ("co", "com", "ac", "edu", "org"):
         root = parts[-3]
-    return root.upper() if len(root) <= 4 else root.capitalize()
+    guess = root.upper() if len(root) <= 4 else root.capitalize()
+    if any(dom == d or dom.endswith("." + d) for d in SERVICE_DOMAINS):
+        # Nothing names the employer: say which service sent it ("Greenhouse", not "Greenhouse-mail"), and
+        # mark it weak so a second reading is asked for.
+        return (platform or re.sub(r"[-_]?mail$", "", root).capitalize()), "platform"
+    return tracker.canonical_company(guess), "domain"
+
+
+def company_from(hd, body, platform=""):
+    """The employer a message is from (see _company_how for where it is read)."""
+    return _company_how(hd, body, platform)[0]
 
 
 MONTH_PAT = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
@@ -468,17 +690,30 @@ DATE_PATS = [
 ]
 
 
-TIME_PAT = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?\b(?:\s*\(?([A-Za-z]{1,4})\)?)?|(\d{1,2}):(\d{2})\s*(?:\(?([A-Z]{2,4})\)?)?")
+# A clock time: "11:59 PM EST", "9:00 - 9:45 AM ET" (the start of a range takes the range's am/pm),
+# "07:04:19 UTC", "00:04, 18 October 2026 (PDT)". Minutes or am/pm are required, so a bare "18" is a day.
+TIME_PAT = re.compile(
+    r"(?<![\d:])(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*(?:([ap])\.?m\.?\b)?"
+    r"(?:\s*(?:-|–|to)\s*\d{1,2}(?::\d{2})?(?::\d{2})?\s*(?:([ap])\.?m\.?\b)?)?"
+    r"(?:\s*\(?\s*([a-z]{1,4}|pacific|eastern|central|mountain)\b(?:\s+(?:daylight |standard )?time)?\)?)?",
+    re.I)
 
 
+# Words that put a date on what he has to do. "by" is the weakest and is tried last.
 DUE_ANCHORS = [
     r"end login date/?time:?", r"deadline(?: is| to complete)?:?", r"must be completed (?:by|before)",
-    r"should be completed (?:by|before)", r"to be completed (?:by|before)", r"completed? (?:it|them|this|the [\w ]{1,30}?)? ?(?:by|before|no later than)",
+    r"should be completed (?:by|before)", r"to be completed (?:by|before)",
+    r"completed? (?:it|them|this|the [\w ]{1,30}?)? ?(?:by|before|no later than)",
     r"submit(?:ted)? (?:it |them |this )?(?:by|before|no later than)", r"no later than",
-    r"expires? in \d{1,3} (?:hours?|days?) at", r"expires? (?:on|at)",
-    r"expiration(?: date)?:?", r"closes? (?:on|at)", r"due (?:on|by|date:?)", r"valid (?:until|through)", r"until",
-    r"available (?:until|through)", r"\bby",
+    r"expires? in \d{1,3} (?:hours?|days?) at", r"(?:will )?expires? (?:on|at)",
+    r"expiration(?: date)?:?", r"closes? (?:on|at)", r"due (?:on|by|date:?)", r"valid (?:until|through)",
+    r"until the following time to (?:start|complete|take|begin) (?:your |the )?(?:assessment|test|challenge)?:?",
+    r"until", r"available (?:until|through)", r"before", r"(?:you are|you're|you have been) scheduled for",
+    r"scheduled for", r"\bby",
 ]
+# A phrase may wrap onto the next line ("assessments expire\n in 24 hours"), so a space in these patterns
+# matches any run of whitespace.
+_ANCHORS = [re.compile(a.replace(" ", r"\s+")) for a in DUE_ANCHORS]
 
 
 TZ_FIXED = {"utc": 0, "gmt": 0, "z": 0, "est": -5, "edt": -4, "cst": -6, "cdt": -5, "mst": -7, "mdt": -6,
@@ -486,35 +721,54 @@ TZ_FIXED = {"utc": 0, "gmt": 0, "z": 0, "est": -5, "edt": -4, "cst": -6, "cdt": 
             "hkt": 8, "sgt": 8, "jst": 9, "kst": 9, "aest": 10, "aedt": 11}
 
 
-TZ_ZONE = {"et": (-5, -4), "ct": (-6, -5), "mt": (-7, -6), "pt": (-8, -7)}
+TZ_ZONE = {"et": (-5, -4), "ct": (-6, -5), "mt": (-7, -6), "pt": (-8, -7),
+           "eastern": (-5, -4), "central": (-6, -5), "mountain": (-7, -6), "pacific": (-8, -7)}
+
+# "11:59 PM EST" written in October means Eastern time as it is on that day, which is EDT: senders write
+# the standard-time name all year. Read as the zone, not as the fixed offset.
+_STANDARD_NAMES = {"est": "et", "cst": "ct", "mst": "mt", "pst": "pt"}
 
 
-WORD_NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "ten": 10, "fourteen": 14}
+WORD_NUM = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+            "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "fourteen": 14, "fifteen": 15,
+            "twenty": 20, "thirty": 30, "forty-eight": 48, "seventy-two": 72}
 
 
 def _us_dst(d):
     return (3 < d.month < 11) or (d.month == 3 and d.day >= 14) or (d.month == 11 and d.day <= 1)
 
 
-def _to_local(naive, tz):
+def _offset(naive, tz):
+    """The UTC offset in hours that `tz` (as a mail writes it) has on that day, or None when unknown."""
     tz = (tz or "").lower()
-    off = None
+    if tz in _STANDARD_NAMES and _us_dst(naive):
+        tz = _STANDARD_NAMES[tz]
     if tz in TZ_FIXED:
-        off = TZ_FIXED[tz]
-    elif tz in TZ_ZONE:
-        off = TZ_ZONE[tz][1 if _us_dst(naive) else 0]
+        return TZ_FIXED[tz]
+    if tz in TZ_ZONE:
+        return TZ_ZONE[tz][1 if _us_dst(naive) else 0]
+    return None
+
+
+def _aware(naive, tz):
+    """A wall-clock time in the mail's zone -> aware datetime. No zone (or one this does not know): his own
+    clock, which is how the mail would be read on his Mac."""
+    off = _offset(naive, tz)
     if off is None:
-        return naive
-    aware = naive.replace(tzinfo=dt.timezone(dt.timedelta(hours=off)))
-    return aware.astimezone().replace(tzinfo=None)
+        return naive.astimezone()
+    return naive.replace(tzinfo=dt.timezone(dt.timedelta(hours=off)))
 
 
-def _parse_date_at(text, ref):
-    """Find a date at the start of text -> (date, end_index) or (None, 0)."""
+def _to_local(naive, tz):
+    return _aware(naive, tz).astimezone().replace(tzinfo=None)
+
+
+def _parse_date_at(text, ref, within=45):
+    """Find a date near the start of text -> (date, start, end) or (None, 0, 0)."""
     best = None
     for kind, pat in DATE_PATS:
-        m = pat.search(text[:60])
-        if not m or m.start() > 25:
+        m = pat.search(text[:within + 30])
+        if not m or m.start() > within:
             continue
         try:
             if kind == "dmy":
@@ -535,72 +789,200 @@ def _parse_date_at(text, ref):
             continue
         if best is None or m.start() < best[1]:
             best = (d, m.start(), m.end())
-    if best is None:
-        return None, 0
-    return best[0], best[2]
+    return best if best else (None, 0, 0)
 
 
-def _parse_time_at(text):
-    m = TIME_PAT.search(text[:40])
-    if not m or m.start() > 12:
-        return None, None
-    if m.group(1):
-        h, mi, ap, tz = int(m.group(1)), int(m.group(2) or 0), m.group(3).lower(), m.group(4)
+def _time_in(text):
+    """The first clock time in text -> (time, tz, start, end) or None."""
+    for m in TIME_PAT.finditer(text):
+        h, mi, ap, ap2, tz = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+        if mi is None and not (ap or ap2):
+            continue
+        h, mi = int(h), int(mi or 0)
+        ap = (ap or ap2 or "").lower()
         if ap == "p" and h < 12:
             h += 12
         if ap == "a" and h == 12:
             h = 0
-    else:
-        h, mi, tz = int(m.group(5)), int(m.group(6)), m.group(7)
-    if h > 23 or mi > 59:
+        if h > 23 or mi > 59:
+            continue
+        tz = (tz or "").lower()
+        if tz and tz not in TZ_FIXED and tz not in TZ_ZONE:
+            tz = ""
+        return dt.time(h, mi), tz, m.start(), m.end()
+    return None
+
+
+def _parse_time_at(text):
+    """A clock time at the start of text (within a few characters) -> (time, tz) or (None, None)."""
+    got = _time_in(text[:40])
+    if not got or got[2] > 12:
         return None, None
-    return dt.time(h, mi), tz
+    return got[0], got[1] or None
 
 
-def extract_due(text, msg_date):
-    """-> (local 'YYYY-MM-DD HH:MM' / 'YYYY-MM-DD' or '', raw text or '')."""
+# Relative windows. The number may be a word or carry markdown stars ("within *5 days*").
+_NUM = r"\*{0,2}(\d{1,3}|" + "|".join(sorted(WORD_NUM, key=len, reverse=True)) + r")\*{0,2}"
+_UNIT = r"[- ]?(business days?|working days?|calendar days?|days?|hours?|hrs?|weeks?)\*{0,2}\b"
+_RELATIVE = [re.compile(p.replace(" ", r"\s+")) for p in (
+    r"within (?:the next |the |a period of )?" + _NUM + _UNIT,
+    r"(?:expire|expires|expiring|close|closes|closing|due) in " + _NUM + _UNIT,
+    r"(?:open|available|valid|active) for (?:the next )?" + _NUM + _UNIT,
+    r"(?:you will have|you'll have|you have) " + _NUM + _UNIT + r" (?:to|in which to)\b",
+    r"\b" + _NUM + _UNIT + r" (?:from|after|of) (?:receipt|receiving|the date|today|now|this email|the time|applying"
+    r"|your application|application)",
+    r"\b" + _NUM + _UNIT + r" (?:prior to|before) (?:your |the )?[\w ]{0,60}?(?:expir|deadline|clos)",
+    r"no later than " + _NUM + _UNIT + r" from now",
+)]
+# A window counts only in a sentence about doing the thing, not one about hearing back or a reminder coming.
+_REL_DOING = re.compile(r"complet|finish|submit|\btake\b|taken|\bstart|begin|expir|\bopen\b|valid|deadline|\bdue\b"
+                        r"|window|timeline|access|available")
+_REL_NOT = re.compile(r"if you don't receive|if you do not receive|you will receive|you'll receive|we will\b|we'll\b"
+                      r"|hear back|hear from|get back to you|reach out|in touch|contact you|notify you|be notified"
+                      r"|respond to you|results|\bif not\b|^if\b|once you (?:begin|start)|after you (?:begin|start)"
+                      r"|once started|once you've started|time limit|timer")
+# "within 24 hours of the HackerRank": a window counted from something other than this mail or the application.
+_REL_OTHER_START = re.compile(r"^\s*of (?!receiv|this|the date|the time|applying|your application|application)")
+_FROM_APPLICATION = re.compile(r"(?:of|from) (?:the (?:time|date) of )?(?:applying|your application|application)")
+_NO_DEADLINE = re.compile(r"no (?:firm|hard|set|strict) deadline|there is no deadline|no deadline")
+
+
+# Where a clause ends: a sentence stop, a bracket or semicolon, a blank line, or the next bullet. A single
+# line break is not one: mail wraps sentences.
+_CLAUSE_END = re.compile(r"[(;)]|[.!?](?:\s|$|(?=[a-z]))|\n\s*\n|\n\s*[*\-\u2022]\s")
+
+
+def _sentence_at(text, i):
+    """The clause of `text` that position i is in."""
+    a = 0
+    for m in _CLAUSE_END.finditer(text, 0, i):
+        a = m.end()
+    m = _CLAUSE_END.search(text, i)
+    return text[a: m.start() + 1 if m else len(text)]
+
+
+def _add_window(start, n, unit):
+    """start + n units; business or working days skip Saturdays and Sundays."""
+    unit = unit.lower()
+    if unit.startswith(("business", "working")):
+        d = start
+        while n > 0:
+            d += dt.timedelta(days=1)
+            if d.weekday() < 5:
+                n -= 1
+        return d
+    if unit.startswith(("hour", "hr")):
+        return start + dt.timedelta(hours=n)
+    if unit.startswith("week"):
+        return start + dt.timedelta(days=7 * n)
+    return start + dt.timedelta(days=n)
+
+
+def _sent_at(msg_date, sent):
+    """The mail's send time as an aware datetime: the full Date header when the caller has it, else noon on
+    its day on his clock (an old caller that only knows the day)."""
+    if sent:
+        try:
+            d = dt.datetime.fromisoformat(str(sent).replace("Z", "+00:00"))
+            return d if d.tzinfo else d.astimezone()
+        except ValueError:
+            pass
     try:
-        ref = to_date(msg_date)
+        day = to_date(msg_date)
     except (ValueError, TypeError):
-        ref = dt.date.today()
-    low = text.lower()
-    m = re.search(r"within\s+\*?(\d{1,2}|" + "|".join(WORD_NUM) + r")\*?\s+(?:business\s+|calendar\s+)?days", low)
-    if not m:
-        m = re.search(r"expires?\s+in\s+\*?(\d{1,2}|" + "|".join(WORD_NUM) + r")\*?\s+days?", low)
-    rel, rel_text = None, ""
-    if m:
-        n = WORD_NUM.get(m.group(1), None)
-        n = int(m.group(1)) if n is None else n
-        rel, rel_text = (ref + dt.timedelta(days=n)).isoformat(), m.group(0)
-    else:
-        # "expires in 24 hours" is the last-day reminder, the one mail where the deadline matters most.
-        # msg_date carries no clock time, so the best this can give is the day it lands on. An absolute
-        # time in the same mail still wins: this is only reached when no anchor found one.
-        m = re.search(r"expires?\s+in\s+\*?(\d{1,3})\*?\s+hours?", low)
-        if m:
-            days = max(1, -(-int(m.group(1)) // 24))              # round up: 24h -> 1 day, 36h -> 2
-            rel, rel_text = (ref + dt.timedelta(days=days)).isoformat(), m.group(0)
-    for anchor in DUE_ANCHORS:
-        for am in re.finditer(anchor, low):
-            window = low[am.end(): am.end() + 70].lstrip(" :*")
-            if window.startswith("the ") or window.startswith("your "):
+        day = dt.date.today()
+    return dt.datetime.combine(day, dt.time(12, 0)).astimezone()
+
+
+def read_due(text, msg_date, sent=None):
+    """The deadline one job mail sets -> {"due", "text", "from", "window"}.
+
+    due     his local time, "YYYY-MM-DD HH:MM", or "YYYY-MM-DD" for a day with no time; "" when the mail
+            states none
+    text    the words it came from
+    from    "mail" or "application": what a relative window ("within 7 days of applying") counts from. The
+            inbox recounts one counted from the application once it knows when that was
+            (inbox.resolve_windows); here it counts from this mail.
+    window  (n, unit) for a relative deadline, else None
+
+    The rules (his, 2026-10-19). Never the send time. A relative window counts from when the mail was sent,
+    to the minute, in the zone the mail names. When a mail gives several, the earliest one wins: the link
+    may stay open until the 29th, but "complete it within 7 days" is the deadline he has to meet.
+    """
+    sent_at = _sent_at(msg_date, sent)
+    has_clock = bool(sent)
+    ref = sent_at.astimezone().date()
+    low = _norm(text)
+    found = []                                     # (aware datetime, due string, raw text, from, window)
+
+    for rx in _RELATIVE:
+        for m in rx.finditer(low):
+            sentence = _sentence_at(low, m.start())
+            if not _REL_DOING.search(sentence) or _REL_NOT.search(sentence.strip()):
+                continue
+            if not re.search(r"\b(?:from|of|after|prior|before)\b", m.group(0)) \
+                    and _REL_OTHER_START.match(low[m.end(): m.end() + 30]):
+                continue
+            n = WORD_NUM.get(m.group(1).replace("*", ""), None)
+            n = int(m.group(1)) if n is None else n
+            unit = m.group(2).replace("*", "")
+            after = low[m.start(): m.end() + 45]
+            frm = "application" if _FROM_APPLICATION.search(after) else "mail"
+            at = _add_window(sent_at, n, unit)
+            due = at.astimezone().strftime("%Y-%m-%d %H:%M") if has_clock else at.astimezone().date().isoformat()
+            found.append((at, due, m.group(0), frm, (n, unit)))
+    if _NO_DEADLINE.search(low):
+        found = []                                 # "we recommend within 7 days, although there is no firm deadline"
+
+    for rx in _ANCHORS:
+        for am in rx.finditer(low):
+            line_start = low.rfind("\n", 0, am.start()) + 1
+            if re.match(r"\s*(?:sent|date|from|to|subject)\s*:", low[line_start:am.start() + 1]):
+                continue                           # a forwarded header's date is when it was sent
+            window = low[am.end(): am.end() + 160].lstrip(" :*\n-")
+            offset = len(low[am.end(): am.end() + 160]) - len(window)
+            if window.startswith(("the ", "your ")):
                 window = window.split(" ", 1)[1]
-            d, end = _parse_date_at(window, ref)
+            d, ds, de = _parse_date_at(window, ref)
             if d is None:
                 continue
-            t, tz = _parse_time_at(window[end:].lstrip(" ,at*"))
+            after = _time_in(window[de: de + 45])
+            if after and after[2] <= 12:
+                t, tz = after[0], after[1]
+            else:
+                before = _time_in(window[max(0, ds - 30): ds])
+                t, tz = (before[0], before[1]) if before else (None, "")
+                if before and not tz:
+                    m = re.match(r"\s*\(?([a-z]{2,4})\)?", window[de: de + 12])
+                    tz = m.group(1) if m and (m.group(1) in TZ_FIXED or m.group(1) in TZ_ZONE) else ""
+            raw = text[am.start(): am.end() + offset + de + 30].split("\n")[0].strip()
             if t is None:
-                # "11:00pm PT on Thursday, October 01": the date is found first, so looking only after it
-                # loses the time, and a bare date is shown as end of day -- later than the real deadline.
-                t, tz = _parse_time_at(window)
-            raw = text[am.start(): am.end() + 70].split("\n")[0].strip()
-            if t is None:
-                return d.isoformat(), raw
-            local = _to_local(dt.datetime.combine(d, t), tz)
-            return local.strftime("%Y-%m-%d %H:%M"), raw
-    if rel:
-        return rel, rel_text
-    return "", ""
+                at = dt.datetime.combine(d, dt.time(23, 59)).astimezone()
+                found.append((at, d.isoformat(), raw, "mail", None))
+            else:
+                at = _aware(dt.datetime.combine(d, t), tz)
+                found.append((at, at.astimezone().strftime("%Y-%m-%d %H:%M"), raw, "mail", None))
+
+    # Never the send time, and nothing in the past: a date at or before the moment the mail was sent is
+    # about something else (when he applied, a forwarded header).
+    floor = sent_at + dt.timedelta(minutes=2) if has_clock else dt.datetime.combine(ref, dt.time(0, 0)).astimezone()
+    found = sorted((f for f in found if f[0] > floor), key=lambda f: f[0])
+    if not found:
+        return {"due": "", "text": "", "from": "mail", "window": None}
+    at, due, raw, frm, window = found[0]
+    if window is not None:
+        # "will expire in 7 days at 11:00pm PT on Thursday, October 01": the date is the same deadline said
+        # exactly, so it beats the rounder window it explains.
+        exact = [f for f in found if f[4] is None and abs((f[0] - at).total_seconds()) <= 36 * 3600]
+        if exact:
+            at, due, raw, frm, window = exact[0]
+    return {"due": due, "text": raw, "from": frm, "window": window}
+
+
+def extract_due(text, msg_date, sent=None):
+    """-> (local 'YYYY-MM-DD HH:MM' / 'YYYY-MM-DD' or '', raw text or ''). See read_due."""
+    got = read_due(text, msg_date, sent)
+    return got["due"], got["text"]
 
 
 def extract_minutes(text):
@@ -656,6 +1038,21 @@ def clean_subject(s):
     s = re.sub(r"\s+", " ", s or "").strip()
     s = re.sub(r"^(?:(?:re|fwd?|fw|aw)\s*:\s*)+", "", s, flags=re.I)
     return s
+
+
+def msg_sent(raw):
+    """The Date header as an ISO time with its offset ("2026-09-25T16:00:54+00:00"), or "" when it cannot be
+    read. Relative deadlines ("within 72 hours") count from this, to the minute."""
+    from email.utils import parsedate_to_datetime
+    try:
+        d = parsedate_to_datetime(raw)
+    except Exception:
+        return ""
+    if d is None:
+        return ""
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return d.isoformat()
 
 
 def msg_date(raw):
@@ -769,6 +1166,7 @@ def fetch_headers(M, uids):
             name, addr = parseaddr(decode_hdr(msg.get("From", "")))
             out.append({"uid": m.group(1), "subject": clean_subject(decode_hdr(msg.get("Subject", ""))),
                         "from_name": name.strip(), "from_addr": addr.lower(), "date": msg_date(msg.get("Date")),
+                        "sent": msg_sent(msg.get("Date")),
                         "msgid": (msg.get("Message-ID") or "").strip(), "unsub": bool(msg.get("List-Unsubscribe"))})
     return out
 
@@ -867,16 +1265,17 @@ def make_item(acct, hd, body, kind, platform, event=None, auth=_READ_IT):
     authorization when the caller has read it already (the scan reads a long message further than
     `body` goes); left out, `body` is read for it."""
     company = (event.get("organizer") or "") if kind == "event" else company_from(hd, body, platform)
-    due, due_text = "", ""
+    due, due_text, due_from, due_window = "", "", "mail", None
     mins = None
     if kind == "event":
         due = event["start"]
     elif kind in ("oa", "interview", "important"):
-        due, due_text = extract_due(hd["subject"] + "\n" + body, hd["date"])
+        got = read_due(hd["subject"] + "\n" + body, hd["date"], hd.get("sent"))
+        due, due_text, due_from, due_window = got["due"], got["text"], got["from"], got["window"]
         mins = extract_minutes(body) if kind == "oa" else None
         if event and event.get("start"):
-            due, due_text = event["start"], ""
-    if due and due < hd["date"]:
+            due, due_text, due_from, due_window = event["start"], "", "mail", None
+    if due and due[:10] < hd["date"]:
         due, due_text = "", ""
     parts = []
     if kind == "event":
@@ -892,6 +1291,8 @@ def make_item(acct, hd, body, kind, platform, event=None, auth=_READ_IT):
         parts.append(fmt_when(due))
     elif due_text:
         parts.append(clip(due_text, 40))
+    elif kind == "oa":
+        parts.append("no deadline found")
     if kind not in tracker.EVENT_KINDS:
         auth = None
     elif auth is _READ_IT:
@@ -903,16 +1304,84 @@ def make_item(acct, hd, body, kind, platform, event=None, auth=_READ_IT):
     if msgid:
         link = "https://mail.google.com/mail/?authuser=%s#search/rfc822msgid:%s" % (acct, urllib.parse.quote(msgid, safe=""))
     item = {"id": new_id(), "key": acct + ":" + (msgid or hd["uid"].decode()), "account": acct, "date": hd["date"],
-            "company": company, "kind": kind, "platform": platform,
+            "sent": hd.get("sent") or "", "company": company, "kind": kind, "platform": platform,
             "title": clip((event.get("summary") or hd["subject"]) if kind == "event" else hd["subject"], 110),
             "role": tracker.extract_role(hd["subject"], body, company) if kind in tracker.EVENT_KINDS else "",
             "detail": " · ".join(parts), "due": due, "due_text": due_text, "mins": mins,
             "status": "done" if kind == "oa_done" else "open", "link": link}
+    if due_window and due_from == "application":
+        # "within 7 days from the time of application": counted from this mail for now; the inbox recounts
+        # it from the application once it sees the other mail (inbox.resolve_windows).
+        item["due_from"], item["due_window"] = due_from, list(due_window)
     if kind in tracker.EVENT_KINDS:
         # Always set, even when empty: "read, and it says nothing" is not "never read" (see reread_work_auth).
         item["work_auth"] = auth["text"] if auth else ""
         item["work_auth_kind"] = auth["kind"] if auth else ""
     return item
+
+
+def read_one(acct, hd, body, event=None, auth=_READ_IT, ai=None):
+    """What a scan makes of one fetched message: its inbox item, or None for mail that is neither job mail
+    nor an invitation. The rules decide; `ai` (a mailai.Reader, when there is a key) is asked only about
+    the mail the rules find ambiguous, and only fields it can quote the mail for change. mail_eval.py
+    measures exactly this function."""
+    kind, platform = classify(hd, body)
+    if not kind and event is not None:
+        kind, platform = "event", ""
+    item = make_item(acct, hd, body, kind, platform, event, auth) if kind else None
+    if ai is not None:
+        item = ai.review(acct, hd, body, item, make=lambda k, p: make_item(acct, hd, body, k, p, event, auth))
+    return item
+
+
+def kind_signals(hd, body):
+    """Every event the mail's words point at, whatever classify chose -> set of kinds. Two or more (beside
+    "applied", which nearly every job mail mentions) is a conflict worth a second reading."""
+    subj, head, lead = _norm(hd["subject"]), _norm(body[:900]), _norm(body[:3000])
+    both = subj + " \n " + head
+    out = set()
+    if phrase_hits(REJECT_STRONG, both) or phrase_hits(REJECT_WEAK, head) >= 2:
+        out.add("rejection")
+    if any(p in both for p in OFFER_PHRASES):
+        out.add("offer")
+    if is_interview(subj, head) and not _ONE_WAY_RE.search(both):
+        out.add("interview")
+    if phrase_hits(OA_DONE, both) and any(w in both for w in OA_WORDS):
+        out.add("oa_done")
+    if any(w in subj for w in OA_WORDS) or is_assessment(subj + "\n" + lead) or _ONE_WAY_RE.search(both):
+        out.add("oa")
+    if any(p in both for p in APPLIED_PHRASES):
+        out.add("applied")
+    return out
+
+
+def ambiguity(hd, body, item):
+    """Why a second reading (mailai.py) is worth asking for one message -> list of reasons, empty when the
+    rules' reading stands. Only job mail ever qualifies."""
+    subj, head = _norm(hd["subject"]), _norm(body[:900])
+    both = subj + " \n " + head
+    dom = hd["from_addr"].split("@")[-1]
+    if any(d in dom for d in SKIP_DOMAINS) or any(w in subj for w in CODE_WORDS):
+        return []
+    if item is None and not job_context(both):
+        return []                      # mail the rules found an event in is job mail, whatever its words
+    if any(p in subj or p in head[:500] for p in NOT_AN_EVENT):
+        return []
+    why = []
+    signals = kind_signals(hd, body) - {"applied"}
+    if item is None:
+        if signals or not hd.get("unsub"):
+            why.append("no event")
+        return why
+    if item["kind"] not in tracker.EVENT_KINDS and item["kind"] != "oa_expired":
+        return why
+    if len(signals) >= 2 or (signals and item["kind"] not in signals and item["kind"] != "applied"):
+        why.append("conflict")
+    if item["kind"] == "oa" and not item.get("due"):
+        why.append("no deadline")
+    if _company_how(hd, body, item.get("platform") or "")[1] in ("domain", "platform"):
+        why.append("weak company")
+    return why
 
 
 def msg_key(acct, hd):
@@ -921,6 +1390,12 @@ def msg_key(acct, hd):
 
 # Mail read before the scan looked for a work-authorization line is read again, this many at a scan.
 REREAD_LIMIT = 600
+
+# The version of the reading rules (what an email is, its deadline, employer and role). Records read under
+# an older version get one more read of the account's mail from history_since, and tracker.reread gives
+# them the new reading without undoing anything done by hand. Bump it with a rule change that should reach
+# mail already read, not only new mail.
+RULES_VERSION = "2026-10-19"
 
 
 def reread_work_auth(M, acct, heads, wanted, days):
@@ -958,10 +1433,12 @@ def reread_work_auth(M, acct, heads, wanted, days):
     return out
 
 
-def scan_account(acct, pw, cfg, days, progress, since=None, known=(), read=None, reread=None, reread_out=None):
+def scan_account(acct, pw, cfg, days, progress, since=None, known=(), read=None, reread=None, reread_out=None,
+                 ai=None):
     """since='YYYY-MM-DD' reads everything from that date (history); known = message keys already processed,
     which are skipped so a scan only reads new mail. reread = older job mail to ask about work
-    authorization (see reread_work_auth); the answers are put into the dict reread_out."""
+    authorization (see reread_work_auth); the answers are put into the dict reread_out. ai = a
+    mailai.Reader for the mail the rules find ambiguous, or None."""
     import imaplib
     host = (cfg.get("hosts") or {}).get(acct, "imap.gmail.com")
     M = imaplib.IMAP4_SSL(host, 993, ssl_context=ssl.create_default_context(), timeout=90)
@@ -985,29 +1462,35 @@ def scan_account(acct, pw, cfg, days, progress, since=None, known=(), read=None,
         bodies = fetch_bodies(M, [c["uid"] for c in cands],
                               progress=lambda i, n: progress("%s: reading %d of %d…" % (acct, i, n)))
         picked = []
-        for hd in cands:
+        for n, hd in enumerate(cands, 1):
+            if ai is not None and n % 25 == 0:      # a second reading takes a moment per message
+                progress("%s: sorting %d of %d…" % (acct, n, len(cands)))
             if read is not None and hd["uid"] in bodies:
                 read[msg_key(acct, hd)] = hd["date"]
             part = bodies.get(hd["uid"]) or {}
             body = part.get("text", "")
-            kind, platform = classify(hd, body)
-            event = first_event(part.get("ics", ""))
-            if not kind:
-                if event is None:
-                    continue
-                kind, platform = "event", ""
-            picked.append((hd, part, body, kind, platform, event))
+            item = read_one(acct, hd, body, first_event(part.get("ics", "")), auth=None, ai=ai)
+            if item is not None:
+                picked.append((hd, part, body, item))
         # Job mail is read for a work-authorization line, the long messages further than their body here.
-        said = read_work_auth_of(M, [(hd["uid"], kind, hd["subject"], hd["uid"], part)
-                                     for hd, part, _, kind, _, _ in picked
-                                     if kind in tracker.EVENT_KINDS and hd["uid"] in bodies])
+        said = read_work_auth_of(M, [(hd["uid"], item["kind"], hd["subject"], hd["uid"], part)
+                                     for hd, part, _, item in picked
+                                     if item["kind"] in tracker.EVENT_KINDS and hd["uid"] in bodies])
         items = []
-        for hd, part, body, kind, platform, event in picked:
-            item = make_item(acct, hd, body, kind, platform, event, auth=said.get(hd["uid"]))
-            if kind in tracker.EVENT_KINDS and hd["uid"] not in said:
-                # Its body, or the longer read of it, could not be fetched. Left unmarked, the message
-                # is read again by the next scan (reread_work_auth).
-                del item["work_auth"], item["work_auth_kind"]
+        for hd, part, body, item in picked:
+            if item["kind"] in tracker.EVENT_KINDS:
+                if hd["uid"] in said:
+                    found = said[hd["uid"]]
+                    item["work_auth"] = found["text"] if found else ""
+                    item["work_auth_kind"] = found["kind"] if found else ""
+                    if found and item["kind"] == "rejection":
+                        reason = "gives the reason: " + workauth.KIND_LABEL.get(found["kind"], found["kind"])
+                        item["detail"] = " · ".join(x for x in (item["detail"], reason) if x)
+                else:
+                    # Its body, or the longer read of it, could not be fetched. Left unmarked, the message
+                    # is read again by the next scan (reread_work_auth).
+                    item.pop("work_auth", None)
+                    item.pop("work_auth_kind", None)
             items.append(item)
         if reread and reread_out is not None:
             progress("%s: reading %d earlier job message%s again for a visa or citizenship line…"
@@ -1024,9 +1507,32 @@ def scan_account(acct, pw, cfg, days, progress, since=None, known=(), read=None,
             pass
 
 
+def misfiled(company):
+    """Is an application filed under no employer at all, but a platform's or a mail service's name
+    ("CodeSignal", "Greenhouse-mail") or a word the old rules took for a company ("OA")? Its mail is matched
+    again once a new reading names the company (tracker.reread). Tidied first, so "The Hartford" is a
+    company."""
+    return not plausible_company(tidy_company(company or ""))
+
+
+def _backup_before_reread():
+    """applications.json and inbox.json as they were, kept once before mail is read again under new rules
+    (beside his other backup-before-* folders)."""
+    folder = os.path.join(APP_DIR, "backup-before-reread-%s" % RULES_VERSION)
+    if os.path.isdir(folder):
+        return
+    os.makedirs(folder)
+    for name in ("applications.json", "inbox.json"):
+        src = os.path.join(APP_DIR, name)
+        if os.path.exists(src):
+            shutil.copy2(src, folder)
+
+
 def scan_all(cfg, progress=lambda t: None, history=False):
     """Scan every account. An account's first scan (or history=True) reads everything since history_since so
-    the application tracker starts complete; later scans read only mail they haven't seen."""
+    the application tracker starts complete; later scans read only mail they haven't seen. An account whose
+    records were read under older rules (RULES_VERSION) is read again from history_since, once, and its
+    records take the new reading (tracker.reread)."""
     TR = tracker
     accounts = cfg.get("accounts") or []
     days = int(cfg.get("scan_days") or 30)
@@ -1038,35 +1544,66 @@ def scan_all(cfg, progress=lambda t: None, history=False):
     keep = (dt.date.today() - dt.timedelta(days=max(days, 45) + 15)).isoformat()
     tr["read"] = {k: v for k, v in tr["read"].items() if v >= keep}
     known = {i.get("key") for i in inbox["items"]} | set(tr["seen"])
-    found, errors, counts, full_done = [], {}, {}, []
+    deleted = {k for k, v in tr["seen"].items() if v == "deleted"}
+    rules = tr.get("rules") or {}                # account -> the RULES_VERSION its records were read under
+    stale = [a for a in accounts if a in tr["history"] and rules.get(a) != RULES_VERSION]
+    if stale:
+        _backup_before_reread()
+    found, errors, counts, full_done, current = [], {}, {}, [], []
     reread = {}                                  # message key -> what an older message says about work authorization
+    again_read = {}                              # account -> keys of its mail read again under the new rules
+    import mailai                                # here, not at the top: mailai reads mail's own rules
+    ai = mailai.from_env()                       # None without a key: the rules alone
     for acct in accounts:
         progress("Connecting to %s…" % acct)
         pw = password_get(acct, cfg)
         if not pw:
             errors[acct] = "no password saved — run: today mail add %s" % acct
             continue
-        full = history or acct not in tr["history"]
-        if full:
+        again_all = acct in stale                # a history rescan of such an account is this read too
+        first = acct not in tr["history"]
+        full = history or first or again_all
+        if again_all:
+            progress("%s: reading your mail since %s again with the updated rules (once, a few minutes)…"
+                     % (acct, short_date(since)))
+        elif full:
             progress("%s: reading your mail since %s (first time only, a few minutes)…" % (acct, short_date(since)))
-        again = dict(sorted(TR.work_auth_unread(tr, acct).items(), key=lambda kv: kv[1][1])[-REREAD_LIMIT:])
+        if again_all:
+            # Everything is read again, deleted applications' mail aside, so it is all read for work
+            # authorization too and the catch-up list is not needed.
+            skip, again = deleted, None
+        else:
+            skip = set(tr["seen"]) if history else known | set(tr["read"])
+            again = dict(sorted(TR.work_auth_unread(tr, acct).items(), key=lambda kv: kv[1][1])[-REREAD_LIMIT:])
+        read_now = {}
         try:
-            items = scan_account(acct, pw, cfg, days, progress, since=since if full else None,
-                                 known=set(tr["seen"]) if history else known | set(tr["read"]),
-                                 read=tr["read"], reread=again, reread_out=reread)
+            items = scan_account(acct, pw, cfg, days, progress, since=since if full else None, known=skip,
+                                 read=read_now, reread=again, reread_out=reread, ai=ai)
         except Exception as e:  # imaplib errors, ssl, socket
             errors[acct] = re.sub(r"\s+", " ", str(e))[:160] or e.__class__.__name__
             continue
+        tr["read"].update(read_now)
         found.extend(items)
         counts[acct] = len(items)
         if full:
             full_done.append(acct)
+        if again_all:
+            again_read[acct] = set(read_now)
+        if again_all or first:
+            current.append(acct)                 # its records now hold this version's reading
+    # Mail read again that is no longer a job event (a job alert once read as an interview) leaves the inbox.
+    for acct, keys in again_read.items():
+        events = {f["key"] for f in found if f.get("account") == acct}
+        inbox["items"] = [i for i in inbox["items"]
+                          if not (i.get("account") == acct and i.get("key") in keys and i["key"] not in events)]
     cutoff = (dt.date.today() - dt.timedelta(days=days)).isoformat()
     merge_inbox(inbox, [f for f in found if f.get("date", "") >= cutoff], accounts, errors, scanned_ok=set(counts))
     save_inbox(inbox)
     read = tr["read"]
     tr = TR.load(APP_DIR)            # fresh copy: keeps any edits made (in the window) while the scan ran
     tr.setdefault("read", {}).update(read)
+    redone = {acct: TR.reread(tr, acct, keys, [f for f in found if f.get("account") == acct], misfiled=misfiled)
+              for acct, keys in again_read.items()}
     TR.ingest_items(tr, inbox["items"])
     TR.ingest_items(tr, found)
     TR.set_work_auth(tr, reread)
@@ -1074,5 +1611,8 @@ def scan_all(cfg, progress=lambda t: None, history=False):
         TR.drop_seed_events(tr, full_done)
         for a in full_done:
             tr["history"][a] = {"since": since, "done": now().strftime("%Y-%m-%d %H:%M")}
+    for a in current:
+        tr.setdefault("rules", {})[a] = RULES_VERSION
     TR.save(APP_DIR, tr)
-    return {"found": len(found), "counts": counts, "errors": errors, "inbox": inbox, "tracker": TR.totals(tr)}
+    return {"found": len(found), "counts": counts, "errors": errors, "inbox": inbox, "tracker": TR.totals(tr),
+            "reread": redone}

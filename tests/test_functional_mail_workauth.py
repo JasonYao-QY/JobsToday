@@ -334,9 +334,12 @@ class AScanOfTheAccount(unittest.TestCase):
         self.M = FakeIMAP(self.box)
         self.key = {m["uid"]: m["key"] for m in self.box}
         import imaplib
+        import mailai
         for target, name, value in [(mail, "APP_DIR", self.home),
                                     (inbox, "INBOX_FILE", os.path.join(self.home, "inbox.json")),
-                                    (imaplib, "IMAP4_SSL", lambda *a, **k: self.M)]:
+                                    (imaplib, "IMAP4_SSL", lambda *a, **k: self.M),
+                                    # the rules alone, whatever key the .env next to these tests holds
+                                    (mailai, "from_env", lambda *a, **k: None)]:
             p = mock.patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
