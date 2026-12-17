@@ -32,6 +32,12 @@ __all__ = [
 # modified copy; nothing here reads settings on its own.
 DEFAULT_RULES = {
     "term": "Summer 2027",
+    # A posting the list gives no season ("N/A") is taken as Summer 2027 and flagged, and the posting check
+    # reads its real season (his call, 2026-11-17: 191 postings at top-tier and strong firms had been
+    # dropped for a season nobody stated). Not when it was posted before this date, before the Summer 2027
+    # round opened, nor when its title names a research program, a co-op or part-time work: those run
+    # year-round or in a school term, and the research ones are nearly all for PhD students.
+    "unstated_term_since": "2026-07-01",
     # Categories he applies in. Hardware and Product are dropped by default;
     # this is a preference with an eligibility shape (major fit), so it is
     # configurable rather than buried.
@@ -77,6 +83,10 @@ _SEASON = _T(r"\b(spring|winter|fall)\b")
 _YEAR = _T(r"\b20\d\d\b")
 _SUMMER = _T(r"\bsummer\b")
 _COOP = _T(r"\bco-?op\b")
+# Roles that, with no season given, run year-round or in a school term rather than over a summer.
+_NOT_A_SUMMER = _T(r"\bresearch(?:er)?\s+(?:scientist\s+)?intern\w*|\bstudent\s+researcher\b"
+                   r"|\bfellow(?:s|ship)?\b|\bresiden(?:t|cy)\b|\bco-?op\b|\bpart[- ]time\b"
+                   r"|\bstudent\s+worker\b|\bnew\s+grad\w*|\bfull[- ]time\b")
 
 
 def _reason(code, text, **extra):
@@ -148,16 +158,42 @@ def exclusion_hit(company, title, exclusions, company_key=None, role_match=None,
     return None
 
 
-def _variant_verdict(v, rules):
+def _no_season(v):
+    """The list states no season for this variant: no term at all, or only "N/A"."""
+    return not [t for t in v.get("terms") or [] if (t or "").strip().upper() not in ("", "N/A")]
+
+
+def _unstated_term(v, title, rules):
+    """Why a variant that states no season is still not taken as rules["term"] -> a drop text, or None when
+    it is (see "unstated_term_since" in DEFAULT_RULES)."""
+    since = rules.get("unstated_term_since")
+    if not since:
+        return "Not a %s posting (no term)." % rules["term"]
+    m = _NOT_A_SUMMER.search(title or "")
+    if m:
+        return ("No season given, and a %s posting with none usually runs year-round or in a school term."
+                % " ".join(m.group(0).lower().split()))
+    posted = v.get("posted_date") or ""
+    if posted < since:
+        return "No season given, and posted %s, before the %s round opened." % (posted or "on no date",
+                                                                               rules["term"])
+    return None
+
+
+def _variant_verdict(v, rules, title=""):
     """(drop_reasons, flags) for one variant."""
     drops, flags = [], []
 
     terms = v.get("terms") or []
-    if rules["term"] not in terms:
+    if _no_season(v):
+        why = _unstated_term(v, title, rules)
+        if why:
+            drops.append(_reason("term", why))
+    elif rules["term"] not in terms:
         drops.append(_reason("term", "Not a %s posting (%s)." % (
-            rules["term"], ", ".join(terms) or "no term")))
+            rules["term"], ", ".join(t for t in terms if t.strip().upper() != "N/A"))))
     else:
-        others = [t for t in terms if t != rules["term"]]
+        others = [t for t in terms if t != rules["term"] and t.strip().upper() != "N/A"]
         if others:
             flags.append(_reason("multi_term",
                                  "Also listed for %s; check it is not a "
@@ -266,7 +302,7 @@ def check(listing, exclusions=(), rules=None, company_key=None, role_match=None,
 
     variant_reasons, kept, flags = [], [], list(tflags)
     for v in listing.get("variants") or []:
-        drops, vflags = _variant_verdict(v, rules)
+        drops, vflags = _variant_verdict(v, rules, title)
         if drops:
             variant_reasons.extend(drops)
         else:
@@ -283,6 +319,14 @@ def check(listing, exclusions=(), rules=None, company_key=None, role_match=None,
                 out["reasons"].append(r)
         return out
 
+    if all(v.get("terms_assumed") for v in kept):
+        # Speedyapply has no term column (listings.py); the posting check at Prepare reads the real one.
+        flags.append(_reason("term_assumed", "The list it came from gives no term, so Summer 2027 is "
+                                             "assumed. The posting check reads the real one."))
+    elif all(v.get("terms_assumed") or _no_season(v) for v in kept):
+        # SimplifyJobs gave no season ("N/A"): taken as rules["term"] until the posting check reads it.
+        flags.append(_reason("term_unstated", "The list gives no season, so %s is assumed. The posting "
+                                              "check reads the real one." % rules["term"]))
     kept_ids = {v["id"] for v in kept}
     locs = [l for l in listing.get("locations") or []
             if l.get("variant") in kept_ids and l["us"] is not False]

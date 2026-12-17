@@ -27,7 +27,7 @@ import daily                                                # noqa: E402
 import report                                               # noqa: E402
 import tracker                                              # noqa: E402
 from jobs import batch, state                               # noqa: E402
-from tests._jobs import NEW, JobsHomeTest, posting          # noqa: E402
+from tests._jobs import NEW, NOW, JobsHomeTest, posting     # noqa: E402
 
 BODY = ("About the role. You will work with engineers on real systems and ship code that matters to the "
         "business. ") * 5
@@ -220,10 +220,13 @@ class RejectedByAFirmThatWouldNotSponsor(BansHome):
         self.assertEqual([e["source"] for e in row["stance"]["evidence"]], ["rejection"])
 
 
-class ARedRowLeavesTheBatch(BansHome):
-    """A row whose posting turns out red is taken out at the next Prepare, unless he keeps it."""
+class ARedRowGoesBackToThePool(BansHome):
+    """A row whose posting turns out red does not count, a report passes over it, and it stays in its place
+    until he skips it or the next Prepare, which returns it to the pool whatever he picks (his call,
+    2026-11-23; from 2026-11-06 it rode along at the bottom of every batch until he skipped it). In the pool
+    it is a candidate like any other: if it still ranks it comes back, and its posting is read again."""
 
-    def test_a_red_row_does_not_count_is_passed_over_by_a_report_and_goes_at_the_next_prepare(self):
+    def test_a_red_row_does_not_count_and_a_report_passes_over_it(self):
         conn = self.conn()
         self.prepare(conn)
         batch.read_postings(conn, fetch=self.fake_fetch)
@@ -232,12 +235,51 @@ class ARedRowLeavesTheBatch(BansHome):
         self.assertNotIn(acme["position"], b["unreported"])
         got = batch.report_through(conn, 2)
         self.assertEqual((got["reported"], got["passed_over"]), (1, [acme["position"]]))
+        answers = batch.why_dropped(conn, "Acme")
+        self.assertIn("not eligible", answers[0]["text"])
+        self.assertIn("until you skip it or the next Prepare returns it to the pool", answers[0]["text"])
+
+    def test_the_next_prepare_returns_it_and_it_comes_back_red_while_it_still_ranks(self):
+        conn = self.conn()
+        first = self.prepare(conn)
+        batch.read_postings(conn, fetch=self.fake_fetch)
+        batch.report_through(conn, 2)                                        # Globex; Acme is passed over
         self.more_postings(posting("hooli", "Hooli", "Software Engineer Intern", "SF", NEW))
         out = self.prepare(conn)
-        self.assertEqual(self.companies(out), ["Hooli"])
-        answers = batch.why_dropped(conn, "Acme")
-        self.assertIn("taken out as not eligible", answers[0]["text"])
-        self.assertIn(CITIZENS, answers[0]["text"])
+        self.assertEqual((out["red_released"], out["red_back"]), (1, 1))
+        self.assertEqual(sorted(self.companies(out)), ["Acme Widgets", "Hooli"])
+        acme = next(r for r in out["rows"] if r["company"] == "Acme Widgets")
+        self.assertEqual(acme["detail"]["returned_from"], first["batch_id"])
+        batch.read_postings(conn, fetch=self.fake_fetch)                     # its posting, read again
+        b = batch.open_batch(conn)
+        acme = next(r for r in b["rows"] if r["company"] == "Acme Widgets")
+        self.assertEqual((acme["stance"]["stance"], acme["stance"]["blocked"]), ("red", True))
+        self.assertNotIn(acme["position"], b["unreported"])
+
+    def test_skip_still_retires_it_for_good(self):
+        conn = self.conn()
+        self.prepare(conn)
+        batch.read_postings(conn, fetch=self.fake_fetch)
+        acme = next(r for r in batch.open_batch(conn)["rows"] if r["company"] == "Acme Widgets")
+        batch.skip(conn, [acme["position"]])                                 # Skip, and only Skip, retires it
+        self.assertIn("you skipped it", batch.why_dropped(conn, "Acme")[0]["text"])
+        batch.report_through(conn, 2)
+        out = self.prepare(conn)
+        self.assertNotIn("Acme Widgets", self.companies(out))
+        self.assertEqual(out["red_released"], 0)
+
+    def test_a_red_row_no_longer_rides_along_past_the_number_asked_for(self):
+        conn = self.conn()
+        self.prepare(conn)
+        batch.read_postings(conn, fetch=self.fake_fetch)
+        batch.report_through(conn, 2)                                        # Globex; Acme is passed over
+        self.more_postings(posting("hooli", "Hooli", "Software Engineer Intern", "SF", NEW),
+                           posting("initech", "Initech", "Software Engineer Intern", "SF", NEW))
+        out = batch.prepare(conn, n=2, fetch=False, now=NOW)
+        self.assertEqual(len(out["rows"]), 2)                                # no red tail past the two
+        self.assertTrue(all(r["detail"].get("carried_from") is None for r in out["rows"]))
+        self.assertEqual(out["red_released"], 1)
+        self.assertFalse(out["short"])
 
     def test_one_he_keeps_stays_red_and_counts(self):
         conn = self.conn()

@@ -56,6 +56,26 @@ class WorkType(unittest.TestCase):
         e = E(title="Material Master Data Intern")
         self.assertNotIn("model-building", e["parts"][0]["text"])
 
+    def test_ai_wording_on_a_business_role_is_not_model_building(self):
+        # His call, 2026-11-17: these filled batches once the big-firm roles ran out.
+        for title in ("AI Business Strategy & Operations Intern", "AI Education Intern", "Intern - Data and AI Enablement",
+                      "Data Analyst Intern - AI & Machine Learning Focus", "AI Product Management Intern",
+                      "Summer 2027 Innovation and AI Transformation Intern", "Intern - Sales Applications & AI Analyst"):
+            e = E(title=title)
+            self.assertEqual((e["parts"][0]["points"], e["parts"][0]["label"]),
+                             (-1, "analytics or business role that mentions AI"), title)
+
+    def test_an_engineering_or_science_role_keeps_its_ai_credit(self):
+        for title in ("AI Engineer Intern - Mission Innovation Lab", "Applied AI Intern", "Data Science & AI Intern",
+                      "AI Research Intern - Time Series Foundation Models", "AI & Operations Research Intern",
+                      "Analytics and Quantitative Modeling Intern", "Machine Learning Engineering Intern"):
+            self.assertEqual(E(title=title)["parts"][0]["points"], 6, title)
+
+    def test_a_business_role_at_a_big_firm_does_not_jump_the_queue(self):
+        e = E(company="Google", title="AI Strategy & Operations Intern", locs=("Mountain View, CA",))
+        self.assertFalse(rank.big_firm_role(e))
+        self.assertTrue(rank.big_firm_role(E(company="Google", title="AI Engineer Intern", locs=("Mountain View, CA",))))
+
 
 class FirmAndCity(unittest.TestCase):
 
@@ -96,6 +116,14 @@ class Adjustments(unittest.TestCase):
         ny = E(title="Software Engineer Intern", locs=("Denver, CO",))
         self.assertEqual(tx["score"], ny["score"] - 1)
         self.assertIn("Texas", " ".join(p["text"] for p in tx["parts"]))
+
+    def test_an_assumed_season_costs_a_point(self):
+        stated = rank.score(filters.check(one(V())), now=NOW)
+        v = V(terms=("N/A",))
+        v["posted_date"] = "2026-10-20"
+        assumed = rank.score(filters.check(one(v)), now=NOW)
+        self.assertEqual(assumed["score"], stated["score"] - 1)
+        self.assertIn("check the season", [p["label"] for p in assumed["parts"]])
 
     def test_bachelors_tag(self):
         b = E(degrees=("Bachelor's",))
@@ -144,6 +172,72 @@ class Order(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertEqual(a[0], "DoorDash")
         self.assertEqual(a[-1], "Tiny Co")
+
+
+def by_score(*entries):
+    return sorted(entries, key=lambda e: -e["score"])
+
+
+class BigFirmsFirst(unittest.TestCase):
+    """His call, 2026-11-11: batches fall largely on big firms."""
+
+    def test_big_firm_role_comes_first_even_when_a_smaller_firm_scores_more(self):
+        small = E(company="Tiny Co", title="Machine Learning Engineer Intern", locs=("SF",))
+        big = E(company="General Motors", title="Software Engineer Intern", locs=("Detroit, MI",))
+        self.assertGreater(small["score"], big["score"])          # 6+3 against 5+2
+        out = rank.prioritize(by_score(small, big))
+        self.assertEqual([e["company"] for e in out], ["General Motors", "Tiny Co"])
+        moved = out[1]
+        self.assertEqual(moved["score"], small["score"])           # the score is not touched
+        self.assertEqual(moved["score"], sum(p["points"] for p in moved["parts"]))
+        self.assertEqual((moved["parts"][-1]["points"], moved["parts"][-1]["label"]), (0, "after big firms"))
+        self.assertIn("no tier list", moved["parts"][-1]["text"])
+        self.assertNotIn("after big firms", [p["label"] for p in small["parts"]])   # copied, not changed
+
+    def test_each_group_keeps_its_ranked_order(self):
+        es = by_score(E(company="NVIDIA", title="Machine Learning Intern", locs=("SF",)),
+                      E(company="Bosch", title="Software Engineer Intern", locs=("Detroit, MI",)),
+                      E(company="Salesforce", title="Software Engineer Intern", locs=("SF",)),
+                      E(company="Tiny Co", title="Machine Learning Engineer Intern", locs=("SF",)),
+                      E(company="Small LLC", title="Software Engineer Intern", locs=("Denver, CO",)))
+        self.assertEqual([e["company"] for e in rank.prioritize(es)],
+                         ["NVIDIA", "Salesforce", "Bosch", "Tiny Co", "Small LLC"])
+
+    def test_off_target_work_at_a_big_firm_waits_its_turn(self):
+        ana = E(company="Goldman Sachs", title="Marketing Analytics Intern", locs=("NYC",))
+        swe = E(company="Tiny Co", title="Software Engineer Intern", locs=("Denver, CO",))
+        self.assertFalse(rank.big_firm_role(ana))
+        out = rank.prioritize(by_score(ana, swe))
+        self.assertEqual([e["company"] for e in out], ["Goldman Sachs", "Tiny Co"])     # score order
+        self.assertEqual(out[0]["parts"], ana["parts"])                                 # nothing to explain
+
+    def test_no_note_when_nothing_moved(self):
+        big = E(company="Salesforce", title="Software Engineer Intern", locs=("SF",))
+        small = E(company="Tiny Co", title="Software Engineer Intern", locs=("Denver, CO",))
+        out = rank.prioritize(by_score(big, small))
+        self.assertEqual(out[1]["parts"], small["parts"])
+
+    def test_the_rule_is_data(self):
+        small = E(company="Tiny Co", title="Machine Learning Engineer Intern", locs=("SF",))
+        big = E(company="General Motors", title="Software Engineer Intern", locs=("Detroit, MI",))
+        off = dict(rank.DEFAULT_PREFS, big_first=None)
+        self.assertEqual([e["company"] for e in rank.prioritize(by_score(small, big), off)],
+                         ["Tiny Co", "General Motors"])
+        top_two_tiers = dict(rank.DEFAULT_PREFS,
+                             big_first={"min_firm_points": 4, "min_work_points": 0, "min_score": 6})
+        self.assertFalse(rank.big_firm_role(big, top_two_tiers))           # General Motors is tier 2
+
+    def test_unrecognised_work_at_a_top_firm_counts_but_a_weak_fit_does_not(self):
+        research = E(company="Microsoft", title="Research Intern - Algorithms Group: Theory",
+                     locs=("Denver, CO",))
+        self.assertEqual(research["work_points"], 0)
+        self.assertTrue(rank.big_firm_role(research))                      # 0 + 6
+        weak = E(company="Applied Materials", title="Industrial Engineering Intern", locs=("Denver, CO",))
+        self.assertFalse(rank.big_firm_role(weak))                         # 0 + 2, under the floor of 6
+
+    def test_feed_spellings_of_listed_firms(self):
+        self.assertEqual(rank.firm_tier("Samsung Semiconductor"), (2, "large firm"))
+        self.assertEqual(rank.firm_tier("Motorola Solutions"), (2, "large firm"))
 
 
 if __name__ == "__main__":

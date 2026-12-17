@@ -102,14 +102,16 @@ class Prepare(ApiHome):
         self.api.jobs_report_through(1)                         # applied to before any page was read
         self.assertNotIn("workauth", state.applied_rows(conn)[0]["detail"])
         said, real = [], batch.prepare
-        with mock.patch.object(batch, "prepare", lambda conn, n=20: real(conn, n=n, fetch=False, now=NOW)):
+        with mock.patch.object(batch, "prepare", lambda conn, n=20, leftover="carry": real(
+                conn, n=n, fetch=False, now=NOW, leftover=leftover)):
             out = self.api._jobs_prepare_work(said.append, 5)
         self.assertEqual(out["kind"], "prepare")
         self.assertTrue(any(line.startswith("Reading the postings you applied to: 1 of 1") for line in said), said)
         w = state.applied_rows(conn)[0]["detail"]["workauth"]
         self.assertEqual((w["stance"], w["kind"], w["text"], w["read"]), ("red", "citizenship", CITIZENS, "page"))
         del said[:]
-        with mock.patch.object(batch, "prepare", lambda conn, n=20: real(conn, n=n, fetch=False, now=NOW)):
+        with mock.patch.object(batch, "prepare", lambda conn, n=20, leftover="carry": real(
+                conn, n=n, fetch=False, now=NOW, leftover=leftover)):
             self.api._jobs_prepare_work(said.append, 5)
         self.assertFalse(any("you applied to" in line for line in said), said)     # once is enough
 

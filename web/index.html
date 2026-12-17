@@ -79,6 +79,7 @@
         <div class="chart" id="aChart"></div>
         <div class="legend"><span><i style="background:var(--accent)"></i>Applied</span><span><i style="background:var(--red);opacity:.55"></i>Rejected</span></div></div>
       <div class="tools">
+        <div class="seg conf" id="aConf"></div>
         <div class="chips" id="aChips"></div>
         <div class="spacer" style="flex:1"></div>
         <input class="field" id="aSearch" placeholder="Search company or role" autocomplete="off" spellcheck="false">
@@ -137,6 +138,7 @@
         <label class="jnum" title="Backlog sweep: also offer postings from before the cutoff that score at least this much. Leave empty to keep the backlog shut.">Backlog from score<input class="field" id="jFloor" type="number" step="0.5" placeholder="off" autocomplete="off"></label>
         <label class="jnum" title="How many postings to ask for">Postings<input class="field" id="jN" type="number" min="1" max="100" value="20"></label>
         <button class="btn primary" id="jPrepare" title="Fetch the feed and put together the next batch">Prepare</button></div>
+      <div class="jleft" id="jLeft" hidden></div>
       <div class="jfacts" id="jFacts"></div>
       <div class="tools">
         <label class="jnum">Applied through<input class="field" id="jThrough" type="number" min="1" placeholder="13" autocomplete="off"></label>

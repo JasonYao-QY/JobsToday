@@ -173,6 +173,30 @@ class WindowJobs(SliceTest):
         self.assertIn("outside this batch", r["bad"]["error"])
         self.assertIn("error", r["worse"])
 
+    def test_two_reports_at_once_run_one_at_a_time(self):
+        """5. Enter and then a click on Report: the second is refused while the first is still saving."""
+        r = self.run_script("""
+            feed([raw("Company %02d" % i) for i in range(1, 6)])
+            api.jobs_prepare(5); wait()
+            gate, real = threading.Event(), batch.report_through
+            def slow(conn, position):
+                gate.wait(10)
+                return real(conn, position)
+            batch.report_through = slow
+            out = {}
+            t = threading.Thread(target=lambda: out.setdefault("first", api.jobs_report_through(3)))
+            t.start()
+            time.sleep(0.3)
+            second = api.jobs_report_through(3)
+            gate.set(); t.join(10)
+            apps = api.apps()["apps"]
+            print(json.dumps({"first": out.get("first"), "second": second, "apps": len(apps),
+                              "events": sum(len(a["events"]) for a in apps)}))
+        """)
+        self.assertEqual(r["first"]["reported"], 3)
+        self.assertIn("still working", r["second"]["error"])
+        self.assertEqual((r["apps"], r["events"]), (3, 3))
+
     def test_verify_without_a_key_is_unverified_and_stays_offline(self):
         """5. urlopen is closed off in the prelude, so a fetch here would surface as an error."""
         r = self.run_script("""
@@ -222,6 +246,71 @@ class WindowJobs(SliceTest):
         self.assertEqual((a["status"], a["reasons"][0]["code"]), ("excluded", "applied"))
         self.assertIn("error", r["empty"])
         self.assertIn("no open batch", r["no_batch"]["error"])
+
+    def test_prepare_takes_his_choice_for_the_open_rows(self):
+        """The page passes carry, release or discard; anything else is refused before any work starts."""
+        r = self.run_script("""
+            feed([raw("Alder"), raw("Birch"), raw("Cedar")])
+            api.jobs_prepare(3); wait()
+            api.jobs_report_through(1)
+            bad = api.jobs_prepare(3, "keep")
+            running = api._jobs.running
+            api.jobs_prepare(3, "release"); wait()
+            print(json.dumps({"bad": bad, "running": running, "out": last(), "state": api.jobs_state()}))
+        """)
+        self.assertIn("error", r["bad"])
+        self.assertFalse(r["running"])
+        out = r["out"]
+        self.assertTrue(out["created"])
+        self.assertEqual((out["released"], out["back"], out["discarded"], out["carried"], out["rows"]),
+                         (2, 2, 0, 0, 2))
+        self.assertEqual((out["red_released"], out["red_back"]), (0, 0))   # the window passes these on too
+        self.assertEqual(r["state"]["last_prepare"]["leftover"], "release")
+        self.assertEqual(sorted(x["detail"]["returned_from"] for x in r["state"]["rows"]), [1, 1])
+
+    def test_prepare_has_every_row_checked_before_it_finishes(self):
+        """With a key, Prepare goes on to have the verifier read every row (his call, 2026-11-06). The network
+        is closed here, so every page is unreadable: each row is tried, nothing is paid for, nothing is
+        taken out of the list, and the end of the Prepare says how the rows came out."""
+        r = self.run_script("""
+            os.environ[batch.KEY_NAME] = "sk-test-not-real"
+            feed([raw("Alder"), raw("Birch")])
+            api.jobs_prepare(20); wait()
+            st = api.jobs_state()
+            print(json.dumps({"done": last(), "preparing": st["preparing"], "running": st["running"],
+                              "checking": [p for p in pushed if "Checking eligibility" in p],
+                              "rows": [x["status"] for x in st["rows"]], "seen": "".join(pushed)}))
+        """)
+        d = r["done"]
+        self.assertEqual((d["kind"], d["rows"], d["checked"], d["check_failed"]), ("prepare", 2, 0, 2))
+        self.assertEqual(d["stances"], {"gray": 2})
+        self.assertTrue(r["checking"])
+        self.assertEqual((r["preparing"], r["running"], r["rows"]), (False, False, ["shown", "shown"]))
+        self.assertNotIn("sk-test-not-real", r["seen"] + str(d))
+
+    def test_the_tab_is_told_while_a_prepare_reads_the_rows(self):
+        """The batch is stored before its rows are read, so the tab shows it at once; `preparing` lets it
+        mark the rows not answered yet as still being read rather than unclear."""
+        r = self.run_script("""
+            feed([raw("Alder")])
+            gate, entered, real = threading.Event(), threading.Event(), batch.check_postings
+            def slow(conn, **k):
+                entered.set()
+                gate.wait(10)
+                return real(conn, **k)
+            batch.check_postings = slow
+            before = api.jobs_state()["preparing"]
+            api.jobs_prepare(20)
+            assert entered.wait(10)
+            during = api.jobs_state()
+            gate.set(); wait()
+            after = api.jobs_state()
+            print(json.dumps({"before": before, "after": [after["running"], after["preparing"]],
+                              "during": [during["running"], during["preparing"], len(during["rows"])]}))
+        """)
+        self.assertFalse(r["before"])
+        self.assertEqual(r["during"], [True, True, 1])
+        self.assertEqual(r["after"], [False, False])
 
     def test_every_field_the_tab_reads_is_in_the_payload(self):
         """The Jobs tab is the one view whose status lines are driven entirely by `jobs_state`. A field the

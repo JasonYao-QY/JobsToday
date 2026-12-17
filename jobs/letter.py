@@ -11,11 +11,15 @@ and his other variants' facts as backup, all verbatim from the file he keeps bes
 (jobs/resume.py builds it from his resume specs). Without the file there is nothing to ground on and the
 writer refuses rather than inventing a career. The model is asked to pick the one or two experiences
 closest to this posting before it writes, and to say why each relates; the picks travel with the draft.
+Since version 4 the letter follows one he wrote and liked (2026-11-13; an invented one stands in for it in this repository): a proper
+greeting, a plain opening line, his closest experience in concrete words, how he works, what he would
+bring, and a courteous close.
 
 It is checked. `problems()` is a plain function over the finished text that looks for the things he keeps
 striking out of drafts: dashes standing in for clauses, stock phrases, rhetorical questions, colon
-reveals, three sentences in a row that start with "I", a close that repeats the opening, and anything on
-his do-not-cite list. A draft that trips it is sent back once with the list attached, and whatever comes
+reveals, three sentences in a row that start with "I", a close that repeats the opening, anything on
+his do-not-cite list, and the marks of a report rather than a letter: never saying what he wants before
+the close, "the posting" in place of the company, "the work was" in place of what he did. A draft that trips it is sent back once with the list attached, and whatever comes
 back is handed over either way, with the remaining problems named, because a draft he can edit beats a
 spinner.
 
@@ -23,42 +27,58 @@ No key handling lives here: the caller passes one in, exactly as it does for ver
 """
 
 import json
+import os
 import re
 import urllib.error
 import urllib.request
 
 __all__ = ["Writer", "problems", "load_profile", "facts_for", "backup_facts", "do_not_cite", "cited",
-           "PROFILE_NAME", "PROMPT_VERSION", "MODEL"]
+           "PROFILE_NAME", "PROMPT_VERSION", "MODEL", "read_about", "about_him", "ABOUT_NAME"]
 
 
 PROFILE_NAME = "resume.json"
+# Optional, beside it: a few lines in his own words about why he does this work.
+ABOUT_NAME = "about-me.txt"
 # 2 (2026-10-19): pick the closest experiences first, open with one as a short story, backup facts from
 # the other variants, the longer list of tells, and a JSON answer that carries the picks.
-PROMPT_VERSION = 2
+# 3 (2026-11-08): a letter from him to the team, not a report on his resume. It speaks to the reader,
+# says what he wants and why, tells one story with few figures, never forces a link to the role,
+# and keeps its warmth through the rewrite; its reason may come from about-me.txt. Checks for
+# the marks of a report (and for too many figures) added to problems().
+# 4 (2026-11-13): he found version 3 read like a mechanical report and gave a letter he liked instead. The
+# prompt now follows that letter's shape (Dear <Company> team, "I'm excited to apply for the <role> role.",
+# three paragraphs, Sincerely) and carries it as the model. The checks lost what that letter breaks on
+# purpose: the excited opener and "I would welcome the opportunity" are no longer stock, a letter need not
+# say "you", the body runs 150 to 260 words, and the "I" run resets at each paragraph.
+PROMPT_VERSION = 4
 # Checked 2026-10-19 against Anthropic's model status table: claude-opus-5 is still active (retirement not
 # before July 2027), but claude-opus-5-5 is the current Opus, so letters use it.
 MODEL = "claude-opus-5-5"
 
 # The letter body (without the "Dear ...," line and the signature), in words.
-MIN_WORDS, MAX_WORDS = 250, 350
+MIN_WORDS, MAX_WORDS = 150, 260
 
 # Phrases that announce a machine wrote it. Lowercase; matched as whole words, so "robust" does not
 # catch "robustness" and "keen" does not catch "keener".
 STOCK = (
-    "i am excited to", "i'm excited to", "excited to apply", "thrilled to",
+    "thrilled to",
     "i am writing to express", "i am writing to apply", "writing to express my interest",
     "passionate about", "deeply passionate", "my passion for",
     "aligns perfectly", "align perfectly", "perfect fit", "ideal candidate",
     "i believe i would be", "i am confident that i", "proven track record",
     "leverage my", "delve into", "deep dive into", "wealth of experience",
     "cutting-edge", "state-of-the-art", "fast-paced environment",
-    "i would welcome the opportunity", "thank you for your time and consideration",
+    "thank you for your time and consideration",
     "it is worth noting", "needless to say", "last but not least",
     # added 2026-10-19
     "i'm drawn to", "i am drawn to", "drawn to", "resonates", "resonated", "resonate",
     "at the intersection of", "eager to", "honed", "showcase", "showcased", "showcasing",
     "spearheaded", "spearheading", "seamless", "seamlessly", "robust", "dynamic", "thrive", "thrived",
     "thriving", "invaluable", "testament", "keen",
+    # added 2026-11-08: a letter talking about itself, and the vocabulary of a report
+    "i am writing mainly about", "i'm writing mainly about", "i bring it up because", "i mention this because",
+    "in this letter", "the other piece i would point to", "relevant experience", "skill set", "skillset",
+    "transferable skills", "directly applicable", "maps directly",
 )
 _STOCK = [(p, re.compile(r"(?<![a-z'])%s(?![a-z])" % re.escape(p))) for p in STOCK]
 
@@ -70,6 +90,22 @@ _NOT_JUST = re.compile(r"\bnot (?:just|merely|simply)\b[^.!?\n]{0,80}?\bbut\b|\b
 _CONNECTIVE = re.compile(r"^(?:moreover|furthermore|additionally)\b", re.I)
 # A colon inside a sentence, setting up what follows ("The result: a 76% drop."). Not a time ("9:30").
 _COLON = re.compile(r"(?<=[A-Za-z)\]\"'])\s?:\s+\S")
+# The marks of a report rather than a letter (2026-11-08). A letter says what he wants before the closing
+# paragraph, names the company rather than "the posting", and keeps him in his own sentences. (Speaking to
+# the reader as "you" was required until 2026-11-13; the letter he liked never does, so it is not.)
+_WANT = re.compile(
+    r"\bI(?:'d|’d| would)\s+(?:really\s+)?(?:love|like|enjoy|want|be glad|be happy)\b"
+    r"|\bI\s+(?:really\s+)?(?:want|hope|enjoy|enjoyed|love|loved|like|liked|care)\b"
+    r"|\bI(?:'m|’m| am)\s+(?:really\s+)?(?:interested|hoping|looking forward|curious|excited)\b"
+    r"|\b(?:interests|appeals to|excites) me\b|\b(?:liked|enjoyed) most\b", re.I)
+_THE_POSTING = re.compile(r"\b(?:the|this)\s+(?:job\s+)?(?:posting|listing)s?\b"
+                          r"|\bthe\s+(?:job|role)\s+description\b", re.I)
+# A figure: a count, a percentage, a multiplier or a measurement. Numbers inside names ("AP28", "bop24", "A6")
+# do not match, and years are skipped where it is counted.
+_FIGURE = re.compile(r"(?<![\w.])\d+(?:[.,]\d+)*(?:%|x|k|K|M|B)?\+?(?!\w)")
+_IMPERSONAL = re.compile(r"\bthe\s+(?:work|task|job)\s+(?:was|involved|included|consisted)\b"
+                         r"|\b(?:was|were)\s+(?:responsible\s+for|tasked\s+with)\b"
+                         r"|\bresponsibilities\s+included\b", re.I)
 _SENTENCE = re.compile(r"[^.!?\n]+[.!?]*")
 _SIGN_OFF = re.compile(r"^(?:best|best regards|regards|sincerely|thank you|thanks|warmly|cheers)[,.!]?$", re.I)
 _WORD = re.compile(r"[a-z][a-z']{3,}")
@@ -177,9 +213,13 @@ def problems(text, avoid=()):
         out.append("a rhetorical question")
     if any(_COLON.search(s) for s in sentences):
         out.append("a colon setting up a reveal; say it in one plain sentence")
-    run = 0
-    for s in sentences:
-        run = run + 1 if re.match(r"^[\"'(]*I(?:'m|'ve|'d|'ll|’m|’ve|’d|’ll)?\b", s) else 0
+    # Counted within a paragraph: a new paragraph starting with "I" after one that ended with it reads fine.
+    for para in body:
+        run = 0
+        for s in _sentences([para]):
+            run = run + 1 if re.match(r"^[\"'(]*I(?:'m|'ve|'d|'ll|’m|’ve|’d|’ll)?\b", s) else 0
+            if run >= 3:
+                break
         if run >= 3:
             out.append('three or more sentences in a row starting with "I"')
             break
@@ -188,15 +228,26 @@ def problems(text, avoid=()):
         shared = opening & closing
         if len(shared) >= 4 and len(shared) >= 0.4 * max(1, len(closing)):
             out.append("the closing restates the opening")
+    flat = [" ".join(p.split()) for p in body]
+    if body and not any(_WANT.search(p) for p in (flat[:-1] or flat)):
+        out.append("nothing before the closing paragraph says what he wants or why the work interests him, "
+                   "so it reads as a report")
+    if any(_THE_POSTING.search(p) for p in flat):
+        out.append('talks about "the posting" as a document; name the company and its work instead')
+    if any(_IMPERSONAL.search(p) for p in flat):
+        out.append('describes "the work" from outside; say what he did')
+    figures = [f for p in flat for f in _FIGURE.findall(p) if not re.match(r"^(?:19|20)\d\d$", f)]
+    if len(figures) > 4:
+        out.append("too many figures (%d); keep at most two" % len(figures))
     if not salutation:
         out.append('no "Dear ...," line to open it')
     if not sign or sign[-1] != "Qingyuan Yao":
         out.append('not signed "Qingyuan Yao" on the last line')
     n = sum(len(p.split()) for p in body)
     if n < MIN_WORDS:
-        out.append("too short at %d words; aim for 250 to 350" % n)
+        out.append("too short at %d words; aim for 170 to 230" % n)
     elif n > MAX_WORDS:
-        out.append("too long at %d words; aim for 250 to 350" % n)
+        out.append("too long at %d words; aim for 170 to 230" % n)
     return out
 
 
@@ -214,7 +265,36 @@ def load_profile(path):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("variants"), dict):
         return None
+    if not data.get("about_him"):
+        lines = read_about(os.path.join(os.path.dirname(os.path.abspath(path)), ABOUT_NAME))
+        if lines:
+            data["about_him"] = lines
     return data
+
+
+def read_about(path):
+    """about-me.txt -> its lines, one statement each; blank lines and "#" comments skipped, [] when absent.
+
+    He writes these himself: where his work has been heading and why he wants the next step. They give a
+    letter a true reason to want the role, so it never has to invent one. They live in their own file
+    because jobs/resume.py rebuilds resume.json from the resume specs and would drop a key it does not know.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+    except OSError:
+        return []
+    out = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            out.append(line.lstrip("-*• ").strip())
+    return [l for l in out if l]
+
+
+def about_him(profile):
+    """The lines about him a letter may use for its reason -> [str]. Empty when he keeps none."""
+    return [s.strip() for s in ((profile or {}).get("about_him") or []) if isinstance(s, str) and s.strip()]
 
 
 def facts_for(profile, variant):
@@ -240,41 +320,89 @@ def backup_facts(profile, variant):
     return out
 
 
-SYSTEM = """You draft a cover letter as Qingyuan Yao, in his own voice. You get the posting, the facts on
-the resume he is sending with it, and, as backup, facts from his other resume variants. Every fact is his
-and true; nothing else is.
+# A letter in the shape of the one he wrote and liked (2026-11-13), carried in the prompt as the model for
+# greeting, shape, length and tone. The company, the work and the school here are invented: his own letter
+# stays in his install. Its colon and its second three-item list break his own rules, as his did; the
+# prompt says not to copy them.
+EXAMPLE = """Dear Northlake Health team,
 
-Step 1, pick. Choose the one or two experiences most closely related to THIS posting and company: the
-same domain, the same technology, or the same kind of problem. Prefer the facts on the resume he is
-sending; use a backup fact only when it is clearly closer to the posting. For each pick, say in one
-sentence why it relates.
+I'm excited to apply for the AI Product Intern role. In my current work as a software engineering intern, I built a Python scheduling assistant using a hosted language-model API and open-source speech tools for a clinic's front desk. I also connected the system to caller identification, saved preferences, and appointment-data services, giving me hands-on experience translating AI capabilities into practical workflows while considering the needs of users in a healthcare context.
 
-Step 2, write.
-- Open with the most related experience as a short story: the problem, what he did, and the result with
-  the real number from the facts. Tie it to something specific in the posting: the team, the product or
-  the problem it describes.
-- Add a second experience paragraph only if it shows a different strength.
-- If a central requirement of the posting is something the facts do not show, say so honestly in one
-  plain line. Do not pretend, and do not apologise.
-- Then his availability, from the facts, and a one-line close that does not repeat the opening.
+I enjoy moving from a problem to a working prototype, then testing the result carefully. My logistics research internship strengthened my approach to validation: I compared expected and actual outputs, investigated failure cases, and used evaluation metrics to assess reliability. I have also built web and mobile products with React, APIs, AWS, and SQL, and collaborated across technical and research teams. I'd bring that mix of AI experimentation, product-minded implementation, and careful evaluation to Northlake's work improving telehealth experiences.
 
-Voice. Natural and plain, like an engineer writing to another engineer. Contractions are fine. Vary the
-sentence length. Do not start three sentences in a row with "I". No rhetorical questions. No colon that
-sets up a reveal. No "not just X but Y" and no "not only X but also Y". No sentence that opens with
-Moreover, Furthermore or Additionally.
+I'm currently pursuing a master's in Computer Science at Analytical University and would welcome the opportunity to contribute to Northlake's product team. Thank you for your consideration.
+
+Sincerely,
+Qingyuan Yao"""
+
+
+SYSTEM = """You write a cover letter as Qingyuan Yao, in his own voice. You get the posting, the facts on the
+resume he is sending with it, facts from his other resume variants as backup, and sometimes a few lines
+about him in his own words. Every fact and every line about him is true; nothing else is.
+
+A cover letter is a short, polished letter from a candidate to a company's team. It should read the way
+a thoughtful graduate student would write it himself: a proper greeting, a plain line saying why he is
+writing, his most related experience in concrete words, how he works, what he would bring to this
+company, and a courteous close. It must not read like a report that sets his resume beside the posting,
+and it is not a story or an essay either.
+
+Step 1, pick. Choose the experiences most closely related to THIS posting and company: the same domain,
+the same technology, or the same kind of problem. Prefer the facts on the resume he is sending; use a
+backup fact only when it is clearly closer to the posting. For each pick, say in one sentence why it
+relates.
+
+Step 2, write. Three paragraphs between the greeting and the sign-off.
+- Greeting: "Dear <Company> team," with the company's name written the way the company writes it
+  ("Dear Northlake Health team,"). Use "Dear <Name>," only if the posting names the person who will read it.
+- Paragraph 1. Open with one plain sentence that names the role: "I'm excited to apply for the <role>
+  role." Then describe the most related experience: his title or setting, what he built, with which
+  tools, and who it was for. One more sentence on what else he did there and what it gave him that
+  matters for this role, tied to the company's field.
+- Paragraph 2. A sentence on how he likes to work, backed by a second experience that shows a different
+  strength. A sentence on other things he has built or done that fit this team, if the facts have them.
+  End with what he would bring to the company's own work, named from the posting ("to Northlake's work
+  improving telehealth experiences").
+- Paragraph 3. Two sentences. He is pursuing a master's in Computer Science at Analytical
+  University and would welcome the opportunity to contribute to the company's team; then thank them for
+  their consideration. Mention his availability here only if the posting asks about dates.
+- Sign-off: "Sincerely," on its own line, then "Qingyuan Yao" on the last line.
+
+Voice.
+- Professional and warm, confident without selling. Contractions are fine (I'm, I'd). American spelling.
+- Describe his work in plain, concrete words: what he built, with what, for whom. At most two figures in
+  the whole letter, and none is fine. Years and numbers inside names do not count.
+- Use "I" for work he did himself and "we" or "our" for work done with a team. Active voice. Never "the
+  work was" or "a study showed".
+- Mostly short, direct sentences. Join two with "and" or "so" rather than stacking "which" and "because"
+  clauses. Within a paragraph, never start three sentences in a row with "I".
+- Name the company and its work. Never discuss "the posting" or "the job description" as a document.
+- Do not overclaim the fit. If the link between his work and the role is loose, describe his work
+  honestly and say plainly what he would like to do there. No clever bridges or analogies, and no
+  invented history with the company or its product.
+- If a central requirement of the posting is something the facts do not show, leave it out rather than
+  apologizing for it.
 
 Hard rules.
-- Every claim must come from the facts given. Never invent an employer, a project, a number, a technology
-  or a date.
+- Every statement about what he did must come from the facts given. Never invent an employer, a project,
+  a number, a technology, a date or a detail that the facts do not contain.
 - No em dashes, en dashes or double hyphens anywhere. If a sentence wants one, rewrite the sentence.
-- No stock phrasing. Not "excited to apply", "writing to express my interest", "passionate about",
-  "aligns perfectly", "proven track record", "I would welcome the opportunity", "I'm drawn to",
-  "resonates", "at the intersection of", "eager to", "honed", "showcase", "spearheaded", "seamless",
-  "robust", "dynamic", "thrive", "invaluable", "testament" or "keen".
+- No colon inside a sentence that sets up a reveal or a list. No rhetorical questions. No "not just X but
+  Y" and no "not only X but also Y". No sentence that opens with Moreover, Furthermore or Additionally.
 - At most one three-item list in the whole letter.
-- 250 to 350 words between the greeting and the signature. "Dear Hiring Team," unless the posting names
-  a person. Signed "Qingyuan Yao" on its own last line.
+- No stock phrasing beyond the plain opening line. Not "writing to express my interest", "passionate
+  about", "aligns perfectly", "proven track record", "I'm drawn to", "resonates", "at the intersection
+  of", "eager to", "honed", "showcase", "spearheaded", "seamless", "robust", "dynamic", "thrive",
+  "invaluable", "testament", "keen", "leverage my", "skill set" or "relevant experience".
+- 170 to 230 words between the greeting and the sign-off.
 - Never cite anything on the do-not-cite list, even where a fact line says it.
+
+Below is a letter he wrote and liked. It is the model for the greeting, the three-paragraph shape, the
+length and the tone. Match how it reads, not what it says: write about the experiences that fit THIS
+posting and THIS company. Its colon and its second three-item list are the two things not to copy.
+
+<example>
+""" + EXAMPLE + """
+</example>
 
 Answer with JSON only, no markdown fence:
 {"picks": [{"experience": "<which fact, in a few words>", "why": "<one sentence>"}],
@@ -396,6 +524,14 @@ class Writer(object):
                ("Do-not-cite list. Never cite any of these, even where a fact line above says them:%s\n\n"
                 % never) if never else "",
                tail))
+        about = about_him(profile)
+        if about:
+            # After the facts and the do-not-cite list, before the posting: the reasons he may give.
+            block = ("About him, in his own words. These are true. Most letters should use none of them. Use one "
+                     "only when it is plainly his reason for this particular role, never more than one, and never "
+                     "list them:\n%s\n\n" % "\n".join("- " + a for a in about))
+            cut = user.rfind(tail)
+            user = (user[:cut] + block + user[cut:]) if cut >= 0 else (user + "\n\n" + block.rstrip())
         messages = [{"role": "user", "content": user}]
         try:
             answer = self._ask(messages)
@@ -407,7 +543,8 @@ class Writer(object):
                     {"role": "assistant", "content": answer},
                     {"role": "user", "content":
                         "That letter breaks the rules in these ways:\n%s\n\nRewrite it. Keep what is "
-                        "specific and true, fix only what is listed, and answer with the same JSON."
+                        "specific and true, and keep it a letter from him to them: fix only what is listed, "
+                        "without making it colder, and answer with the same JSON."
                         % "\n".join("- " + b for b in bad)}]
                 again, again_picks = parse_answer(self._ask(messages))
                 if again:

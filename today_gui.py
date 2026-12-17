@@ -64,6 +64,7 @@ from background import BackgroundTask  # noqa: E402
 from env import account_hints, browser as browser_setting  # noqa: E402
 from report import report_applied  # noqa: E402
 import tracker as TR  # noqa: E402  (application tracker: applications.json)
+import confirm  # noqa: E402  (which email backs each application, and finding it for the ones none does)
 from jobs import batch as JOBS  # noqa: E402  (the Jobs tab; the only door into jobs/)
 
 LOG_DIR = os.path.join(APP_DIR, "logs")
@@ -226,6 +227,11 @@ class Api(object):
         # page) never run at the same time.
         self._jobs = BackgroundTask("jobs", self._push, "onJobs",
                                     on_error=lambda e, tb: log("jobs: CRASHED: %s\n%s" % (e, tb)))
+        # One write to the Jobs tab at a time (see _jobs_call).
+        self._jobs_write = threading.Lock()
+        # True while the jobs task is a Prepare: the tab marks rows the verifier has not answered for yet as
+        # still being read, instead of "unclear".
+        self._jobs_preparing = False
 
     def _push(self, fn, payload):
         if fn == "onScan":
@@ -551,11 +557,12 @@ class Api(object):
     # ---- application tracker ----------------------------------------------------
 
     def _tracker(self):
-        tr = TR.load(APP_DIR)
-        if not tr["apps"] and not tr["seen"]:
-            # first look: start from what the inbox already knows; Check mail fills in the full history
-            if TR.ingest_items(tr, load_inbox()["items"]):
-                TR.save(APP_DIR, tr)
+        with TR.LOCK:
+            tr = TR.load(APP_DIR)
+            if not tr["apps"] and not tr["seen"]:
+                # first look: start from what the inbox already knows; Check mail fills in the full history
+                if TR.ingest_items(tr, load_inbox()["items"]):
+                    TR.save(APP_DIR, tr)
         return tr
 
     @safe
@@ -565,6 +572,11 @@ class Api(object):
         # posting said) is known only to jobs/, so the answer is asked for there.
         blocks = _work_auth(JOBS.work_auth_blocks, {})
         stances = _work_auth(JOBS.app_stances, {})          # one eligibility color per application
+        try:
+            offers = confirm.suggestions(tr)                 # possible matches for the ones no email backs
+        except Exception as e:                               # a hint, never worth losing the tab over
+            log("apps: suggestions failed: %r" % (e,))
+            offers = {}
         rows = []
         for a in tr["apps"]:
             r = TR.derive(a)
@@ -575,24 +587,38 @@ class Api(object):
                 e["date_fmt"] = short_date(e["date"])
             for k in ("applied", "last", "stage_date", "ended"):
                 r[k + "_fmt"] = short_date(r[k]) if r[k] else ""
+            ev = r["evidence"]
+            for st in ev["steps"].values():
+                st["date_fmt"] = short_date(st["date"])
+            if ev["event"]:
+                ev["event"]["date_fmt"] = short_date(ev["event"]["date"])
+            lk = r["lookup"]
+            if lk:
+                for k in ("on", "since", "until"):
+                    lk[k + "_fmt"] = short_date(lk[k]) if lk.get(k) else ""
+            r["suggest"] = offers.get(a["id"], [])
+            for s in r["suggest"]:
+                s["date_fmt"] = short_date(s["date"]) if s.get("date") else ""
             rows.append(r)
         cfg = load_config()
         return {"apps": rows, "totals": TR.totals(tr), "weekly": TR.weekly(tr, 12),
                 "history": tr["history"], "history_since": cfg.get("history_since") or TR.DEFAULT_HISTORY_SINCE,
                 "history_since_fmt": short_date(cfg.get("history_since") or TR.DEFAULT_HISTORY_SINCE),
                 "accounts": cfg.get("accounts") or [], "updated": tr.get("updated", ""),
+                "lookup_days": confirm.LOOKUP_DAYS,
                 "stages": [[k, TR.STAGE_LABEL[k]] for k in TR.STAGES],
                 "statuses": [[k, TR.STATUS_LABEL[k]] for k in TR.STATUSES]}
 
     def _tr_edit(self, fn):
-        tr = TR.load(APP_DIR)
-        try:
-            out = fn(tr)
-        except KeyError:
-            raise UserError("that application no longer exists (changed elsewhere?)")
-        except ValueError as e:
-            raise UserError(str(e))
-        TR.save(APP_DIR, tr)
+        with TR.LOCK:
+            tr = TR.load(APP_DIR)
+            try:
+                out = fn(tr)
+            except KeyError:
+                raise UserError("that application no longer exists (changed elsewhere?)")
+            except ValueError as e:
+                raise UserError(str(e))
+            TR.save(APP_DIR, tr)
         return out
 
     @safe
@@ -612,6 +638,31 @@ class Api(object):
     def app_merge(self, src_id, dst_id):
         dst = self._tr_edit(lambda tr: TR.merge(tr, src_id, dst_id))
         return {"id": dst["id"]}
+
+    @safe
+    def apps_match(self):
+        """File the mail already on file under the applications you reported and no email backs
+        (confirm.reconcile). No network: Check mail does the same, and also looks in Gmail."""
+        with TR.LOCK:
+            tr = TR.load(APP_DIR)
+            out = confirm.reconcile(tr)
+            n = len(out["merged"]) + len(out["moved"]) + len(out["duplicates"])
+            if n:
+                TR.save(APP_DIR, tr)
+            left = TR.totals(tr)["unconfirmed"]
+        log("apps: matched %d (merged %d, moved %d, duplicates %d), %d still with no email"
+            % (n, len(out["merged"]), len(out["moved"]), len(out["duplicates"]), left))
+        return {"matched": n, "apps": len({m["app"] for k in out for m in out[k]}), "unconfirmed": left}
+
+    @safe
+    def app_confirm(self, app_id, value="yes"):
+        """You know it went through though no email says so ("yes"), or take that back ("")."""
+        self._tr_edit(lambda tr: TR.update(tr, app_id, {"confirm": value or ""}))
+
+    @safe
+    def app_not_same(self, app_id, ref):
+        """A possible match the panel offered is not this application's: stop offering it."""
+        self._tr_edit(lambda tr: confirm.dismiss(tr, app_id, ref))
 
     @safe
     def report_applied(self, company, role="", date=None):
@@ -641,48 +692,80 @@ class Api(object):
         # for the same reason, but the page is not the only possible caller.
         if kw.get("writes") and self._jobs.running:
             raise UserError("still working on the last request; try again in a moment")
-        with contextlib.closing(JOBS.connect()) as conn:
-            try:
-                return fn(conn, *args)
-            except ValueError as e:
-                raise UserError(str(e))
+        # Every call from the page runs on a thread of its own, so a second Report pressed while the first is
+        # still saving would run beside it (2026-10-31: the two left applications.json half-written). Writes
+        # run one at a time; one asked for meanwhile is refused, as during a prepare.
+        lock = self._jobs_write if kw.get("writes") else None
+        if lock is not None and not lock.acquire(False):
+            raise UserError("still working on the last request; try again in a moment")
+        try:
+            with contextlib.closing(JOBS.connect()) as conn:
+                try:
+                    return fn(conn, *args)
+                except ValueError as e:
+                    raise UserError(str(e))
+        finally:
+            if lock is not None:
+                lock.release()
 
     @safe
     def jobs_state(self):
         """The tab's payload. Reads what is on disk; never fetches, never verifies, creates nothing."""
         out = JOBS.status()
         out["running"] = self._jobs.running
+        out["preparing"] = self._jobs.running and self._jobs_preparing
         return out
 
     @safe
-    def jobs_prepare(self, n=20):
+    def jobs_prepare(self, n=20, leftover="carry"):
+        """`leftover`: what happens to the open batch's unreported rows, one of JOBS.LEFTOVER (carry them
+        over, release them to the pool, or discard them)."""
         try:
             n = int(n)
         except (TypeError, ValueError):
             raise UserError("how many? give a number")
         if not 1 <= n <= 100:
             raise UserError("ask for between 1 and 100 postings")
-        if not self._jobs.start(self._jobs_prepare_work, n):
+        if leftover not in JOBS.LEFTOVER:
+            raise UserError("carry the unreported rows over, return them to the pool, or discard them?")
+        if not self._jobs.start(self._jobs_prepare_work, n, leftover):
             return {"started": False, "running": True}
         return {"started": True}
 
-    def _jobs_prepare_work(self, progress, n):
-        progress("Fetching the feed…")
-        with contextlib.closing(JOBS.connect()) as conn:
-            out = JOBS.prepare(conn, n=n)
-            # Every row shows pay, and a Workday or Oracle row the skills to enter. Reading them opens each
-            # posting once; no key and no model are involved. It also asks whether each posting is still open.
-            progress("Reading the postings…")
-            JOBS.read_postings(conn, progress=lambda done, total: progress(
-                "Reading the postings: %d of %d…" % (done, total)))
-            # A rejection is held against what its posting said. Applications reported before that was
-            # read have theirs read now, once each; after the first time there is usually nothing to do.
-            JOBS.read_applied(conn, progress=lambda done, total: progress(
-                "Reading the postings you applied to: %d of %d…" % (done, total)))
+    def _jobs_prepare_work(self, progress, n, leftover="carry"):
+        self._jobs_preparing = True
+        try:
+            progress("Fetching the feed…")
+            with contextlib.closing(JOBS.connect()) as conn:
+                out = JOBS.prepare(conn, n=n, leftover=leftover)
+                # Every row shows pay, and a Workday or Oracle row the skills to enter. Reading them opens
+                # each posting once; no key and no model are involved. It also asks whether each posting is
+                # still open.
+                progress("Reading the postings…")
+                pages = {}
+                JOBS.read_postings(conn, pages=pages, progress=lambda done, total: progress(
+                    "Reading the postings: %d of %d…" % (done, total)))
+                # Every row's eligibility before he starts on the list (his call, 2026-11-06): the verifier
+                # reads each open row it has not answered for yet, from the pages just fetched. Opening a
+                # row no longer does. With no key this reads nothing.
+                chk = JOBS.check_postings(conn, pages=pages, progress=lambda done, total: progress(
+                    "Checking eligibility: %d of %d…" % (done, total)))
+                pages.clear()
+                if chk["error"]:
+                    log("jobs: check_postings: %s" % chk["error"])
+                # A rejection is held against what its posting said. Applications reported before that was
+                # read have theirs read now, once each; after the first time there is usually nothing to do.
+                JOBS.read_applied(conn, progress=lambda done, total: progress(
+                    "Reading the postings you applied to: %d of %d…" % (done, total)))
+        finally:
+            self._jobs_preparing = False
         return {"kind": "prepare", "batch_id": out["batch_id"], "created": out["created"],
                 "rows": len(out["rows"]), "requested": out["requested"], "found": out["found"],
                 "added": out["added"], "carried": out["carried"], "short": out["short"],
-                "swept": out["swept"], "feed_error": out["feed"]["error"]}
+                "swept": out["swept"], "released": out["released"], "back": out["back"],
+                "red_released": out["red_released"], "red_back": out["red_back"],
+                "discarded": out["discarded"], "feed_error": out["feed"]["error"],
+                "checked": chk["checked"], "check_failed": chk["failed"], "stances": chk["stances"]}
 
     @safe
     def jobs_sweep(self, floor):
@@ -691,7 +774,8 @@ class Api(object):
 
     @safe
     def jobs_verify(self, position):
-        """Verify one row, when he opens it. A page fetch and possibly an LLM call, so off the UI thread."""
+        """Have one row read again, when he presses Verify (Prepare reads every row; opening one reads
+        nothing). A page fetch and possibly an LLM call, so off the UI thread."""
         try:
             position = int(position)
         except (TypeError, ValueError):
@@ -874,10 +958,15 @@ class Api(object):
         # the difference between asking before and asking after.
         after = _work_auth(JOBS.closed_by_rejection, None)
         closed = [c for c in after if c not in before] if before is not None and after is not None else []
-        log("scan: FINISHED in %.0fs, %d relevant messages, per account %s, errors %s, tracker %s, closed %s"
-            % (time.time() - t0, res["found"], res["counts"], res["errors"] or "none", res.get("tracker"),
-               closed or "none"))
-        return {"found": res["found"], "errors": res["errors"], "tracker": res.get("tracker"), "closed": closed}
+        # A confirmation for a role still open in the Jobs tab closes that row (2026-11-13).
+        matched = _work_auth(JOBS.reconcile_applied, [])
+        if matched:
+            log("scan: Jobs rows reported from mail: %s" % matched)
+        log("scan: FINISHED in %.0fs, %d relevant messages, per account %s, errors %s, tracker %s, closed %s, "
+            "matched %s, looked up %s" % (time.time() - t0, res["found"], res["counts"], res["errors"] or "none",
+                                          res.get("tracker"), closed or "none", res.get("matched"), res.get("looked_up")))
+        return {"found": res["found"], "errors": res["errors"], "tracker": res.get("tracker"), "closed": closed,
+                "matched": res.get("matched", 0), "looked_up": res.get("looked_up", 0)}
 
 
 # ----------------------------------------------------------------------------

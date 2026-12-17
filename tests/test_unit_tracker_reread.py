@@ -146,5 +146,46 @@ class NothingDoneByHandIsUndone(unittest.TestCase):
         self.assertEqual(d, after)
 
 
+class AnApplicationNamedByAMisreading(unittest.TestCase):
+    """tracker.reread, 2026-10-31: an application whose own mail no longer names its company was named by the
+    old reading ("Performance" out of "Your application for Performance Engineer Intern ... at Initech")."""
+
+    def test_its_mail_goes_to_the_company_the_mail_now_names(self):
+        d = records(("Performance", "Performance Engineer Intern",
+                     [ev(1, "applied", "Performance", "2026-09-10", "Performance Engineer Intern")]))
+        got = tracker.reread(d, ME, {key(1)}, [item(1, "applied", "Initech", "2026-09-10",
+                                                    "Performance Engineer Intern")], misfiled=misfiled)
+        apps = by_company(d)
+        self.assertNotIn("Performance", apps)
+        self.assertEqual([e["kind"] for e in apps["Initech"]["events"]], ["applied"])
+        self.assertEqual(got["moved"], 1)
+
+    def test_one_email_that_still_names_it_keeps_it(self):
+        d = records(("Hooli", "ML Intern", [ev(1, "applied", "Hooli", "2026-09-01", "ML Intern"),
+                                            ev(2, "oa", "Hooli", "2026-09-10")]))
+        tracker.reread(d, ME, {key(1), key(2)}, [item(1, "applied", "Hooli", "2026-09-01", "ML Intern"),
+                                                 item(2, "oa", "Pied Piper", "2026-09-10")], misfiled=misfiled)
+        self.assertEqual(len(d["apps"]), 1)
+        self.assertEqual([e["kind"] for e in by_company(d)["Hooli"]["events"]], ["applied", "oa"])
+
+    def test_an_event_under_an_address_written_out_moves_to_the_employer(self):
+        d = records(("Initech", "", [ev(1, "applied", "Initech", "2026-09-01")]),
+                    ("?", "", [ev(2, "oa", "?", "2026-09-05")]))
+        tracker.reread(d, ME, {key(2)}, [item(2, "oa", "Initech", "2026-09-05")], misfiled=misfiled)
+        apps = by_company(d)
+        self.assertNotIn("?", apps)
+        self.assertEqual([e["kind"] for e in apps["Initech"]["events"]], ["applied", "oa"])
+
+    def test_a_note_or_a_platform_reading_keeps_it(self):
+        d = records(("Performance", "", [ev(1, "applied", "Performance", "2026-09-10")]),
+                    ("Globex Labs", "", [ev(2, "oa_done", "Globex Labs", "2026-09-12")]))
+        d["apps"][0]["note"] = "asked about the team"
+        tracker.reread(d, ME, {key(1), key(2)}, [item(1, "applied", "Initech", "2026-09-10"),
+                                                 item(2, "oa_done", "CodeSignal", "2026-09-12")], misfiled=misfiled)
+        apps = by_company(d)
+        self.assertEqual(len(apps["Performance"]["events"]), 1)
+        self.assertEqual(len(apps["Globex Labs"]["events"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

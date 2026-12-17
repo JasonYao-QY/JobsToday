@@ -18,6 +18,10 @@ has several applications and the email doesn't name the role, it's attached to t
 One more thing is read off a record: whether its company turned you down over work authorization (a visa,
 citizenship, a clearance). work_auth_block() says so, and why, and the Jobs tab stops offering that
 company. It is derived like stage and status, so it too can be overridden by hand.
+
+And one more: which email confirms the application happened at all (evidence()). An application you
+reported yourself has none until its confirmation, an assessment or a rejection is filed under it;
+confirm.py finds that mail when it was filed under another record, and looks in Gmail for the rest.
 """
 
 import datetime as dt
@@ -25,6 +29,9 @@ import json
 import os
 import html
 import re
+import shutil
+import tempfile
+import threading
 import time
 import uuid
 
@@ -52,11 +59,60 @@ def path(app_dir):
     return os.path.join(app_dir, "applications.json")
 
 
-def load(app_dir):
+# Every load-change-save of applications.json in this process holds this lock: the window's API calls each
+# run on a thread of their own, and the mail scan on another. On 2026-10-31 two reports saved at once through
+# one temporary file; applications.json was left half-written, the next load read it as an empty tracker, and
+# the save after that kept only that morning's reports. report.report_applied, the window's edits and the
+# mail scan take LOCK around load, change and save; save takes it as well.
+LOCK = threading.RLock()
+
+
+class Unreadable(Exception):
+    """applications.json is there, but neither it nor the copy kept before the last save can be read."""
+
+
+def backup_dir(app_dir):
+    """Where the copy before the last save, and any file that could not be read, are kept (git ignores
+    backup-*/ folders: they are his data)."""
+    return os.path.join(app_dir, "backup-tracker")
+
+
+def prev_path(app_dir):
+    return os.path.join(backup_dir(app_dir), "applications.prev.json")
+
+
+_MISSING = object()
+
+
+def _read(p):
+    """The JSON in p; _MISSING when there is no such file; None when it is there but cannot be read."""
     try:
-        with open(path(app_dir), "r", encoding="utf-8") as f:
-            d = json.load(f) or {}
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return _MISSING
     except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def load(app_dir):
+    """The tracker. No file yet is a new, empty tracker. A file that is there but cannot be read is never
+    taken for an empty one, since the next save would erase every record: the copy kept before the last save
+    is read instead, and the unreadable file is kept in backup_dir. Neither readable: Unreadable."""
+    p = path(app_dir)
+    d = _read(p)
+    if d is None:
+        keep = os.path.join(backup_dir(app_dir), "applications.unreadable-%s.json" % time.strftime("%Y%m%d-%H%M%S"))
+        try:
+            os.makedirs(backup_dir(app_dir), exist_ok=True)
+            shutil.copy2(p, keep)
+        except OSError:
+            pass
+        d = _read(prev_path(app_dir))
+        if d is None or d is _MISSING:
+            raise Unreadable("applications.json cannot be read (a copy is kept as %s)" % keep)
+    elif d is _MISSING:
         d = {}
     d.setdefault("apps", [])
     d.setdefault("seen", {})       # message key -> app id ("deleted" once its application was deleted)
@@ -68,11 +124,26 @@ def save(app_dir, d, today=None):
     d["totals"] = totals(d, today)          # stored too, so the file alone answers "how many?"
     d["updated"] = time.strftime("%Y-%m-%d %H:%M")
     p = path(app_dir)
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, indent=1, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp, p)
+    with LOCK:
+        # A temporary file of its own, so that no two writers ever write into the same one, and the version
+        # being replaced is kept (only a readable one: a broken file never overwrites the last good copy).
+        fd, tmp = tempfile.mkstemp(prefix=".applications.", suffix=".json.tmp", dir=os.path.dirname(p) or ".")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(d, f, indent=1, ensure_ascii=False)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            if _read(p) not in (None, _MISSING):
+                os.makedirs(backup_dir(app_dir), exist_ok=True)
+                shutil.copy2(p, prev_path(app_dir))
+            os.replace(tmp, p)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def new_id():
@@ -216,7 +287,12 @@ def company_key(s):
 ALIASES = {"ctc": "Chicago Trading Company", "gm": "General Motors", "mlp": "Millennium Management",
            "sig": "Susquehanna International Group", "hrt": "Hudson River Trading", "jpmc": "JPMorgan Chase",
            "jpm": "JPMorgan Chase", "bofa": "Bank of America", "dfa": "Dimensional Fund Advisors",
-           "spgi": "S&P Global", "fisglobal": "FIS", "imc": "IMC Trading", "amex": "American Express"}
+           "spgi": "S&P Global", "fisglobal": "FIS", "imc": "IMC Trading", "amex": "American Express",
+           # read off senders' names and Workday tenants in the 2026-10-31 re-check
+           "hl": "Houlihan Lokey", "ea": "Electronic Arts", "rvtech": "Rivian and Volkswagen Group Technologies",
+           "nymets": "New York Mets", "nokiame": "Nokia", "haier": "GE Appliances", "countryifb": "COUNTRY Financial",
+           "slihrms": "AtkinsRéalis", "snapchat": "Snap", "bcg": "Boston Consulting Group", "hmhw": "HMH",
+           "amfam": "American Family Insurance", "q2ebanking": "Q2", "wexinc": "WEX"}
 
 
 def canonical_company(name):
@@ -246,12 +322,21 @@ def same_company(a, b):
     return False
 
 
+# "Engineer II" is "Engineer 2"; a plural is the word ("Applications Developer", "Application Developer").
+ROMAN = {"i": "1", "ii": "2", "iii": "3", "iv": "4"}
+
+
 def role_tokens(s):
     out = set()
     for t in tokens(s):
         if t in ROLE_DROP or re.fullmatch(r"\d{2,}", t):
             continue
-        out.add(STEM.get(t, t))
+        t = ROMAN.get(t, t)
+        if len(t) > 4 and t.endswith("s") and not t.endswith(("ss", "us", "is")):
+            t = t[:-1]
+            if t in ROLE_DROP:
+                continue                    # "programs", "positions"
+        out.add(STEM.get(t, STEM.get(t + "s", t)))
     return out
 
 
@@ -413,6 +498,7 @@ def reread(d, account, keys, items, misfiled=lambda company: False):
         if ev and ev["key"] in keys:
             new[ev["key"]] = ev
     counts = {"updated": 0, "moved": 0, "dropped": 0, "added": 0}
+    misnamed = _misnamed(d, account, keys, new, misfiled)
     for a in d["apps"]:
         kept = []
         for e in a["events"]:
@@ -425,8 +511,12 @@ def reread(d, account, keys, items, misfiled=lambda company: False):
                 counts["dropped"] += 1
                 d["seen"].pop(k, None)
                 continue
-            if not e.get("moved") and not (a.get("manual") or {}).get("company") and misfiled(app_company(a)) \
-                    and not same_company(app_company(a), ev.get("company", "")):
+            # Filed under a name that is no employer and now read as one: it moves, even when the old name
+            # "contains" the new one ("recruitment initechcapital.com" and "Initechcapital").
+            junk = misfiled(app_company(a)) and not misfiled(ev.get("company", "")) and bool(ev.get("company"))
+            if not e.get("moved") and not (a.get("manual") or {}).get("company") \
+                    and (junk or (misfiled(app_company(a)) or a.get("id") in misnamed)
+                         and not same_company(app_company(a), ev.get("company", ""))):
                 counts["moved"] += 1
                 d["seen"].pop(k, None)              # matched again below
                 continue
@@ -444,6 +534,27 @@ def reread(d, account, keys, items, misfiled=lambda company: False):
     return counts
 
 
+def _misnamed(d, account, keys, new, misfiled):
+    """The applications (ids) whose name was itself an old misreading: every email on them was read again,
+    and none of them names the application's company any more ("Performance", out of "Your application for
+    Performance Engineer Intern ... at Initech", now reads Initech). Their mail is matched again like mail filed
+    under a platform's name. One email that still names the company keeps the application where it is (a
+    ByteDance application with a TikTok assessment stays ByteDance's), and so does anything done by hand: a
+    company set by hand, a note, a hand-moved or hand-added event, or mail that could not be read again."""
+    out = set()
+    for a in d["apps"]:
+        if (a.get("manual") or {}).get("company") or a.get("note") or not a.get("events"):
+            continue
+        if any(e.get("source", "mail") != "mail" or e.get("account") != account or e.get("key") not in keys
+               or e.get("moved") for e in a["events"]):
+            continue
+        now = [new[e["key"]] for e in a["events"] if e["key"] in new]
+        if now and not any(same_company(app_company(a), ev.get("company", "")) for ev in now) \
+                and not any(misfiled(ev.get("company", "")) for ev in now):
+            out.add(a.get("id"))
+    return out
+
+
 def drop_seed_events(d, accounts):
     """Once an account's real history is in, the hand-seeded copies of its emails go (like the inbox does)."""
     accounts = set(accounts)
@@ -459,7 +570,64 @@ def drop_seed_events(d, accounts):
 # derived view
 # ----------------------------------------------------------------------------
 
+# ----------------------------------------------------------------------------
+# confirmation: the email that shows an application happened
+# ----------------------------------------------------------------------------
+
+# What an email filed under an application says happened to it: received (a confirmation), being dealt
+# with (an assessment, an interview, an offer), or ended (a rejection).
+EVIDENCE_STEP = {"applied": "received", "oa": "progress", "oa_done": "progress", "interview": "progress",
+                 "offer": "progress", "rejection": "ended"}
+EVIDENCE_STEPS = ("received", "progress", "ended")
+EVIDENCE_LABEL = {"received": "Received", "progress": "In process", "ended": "Ended"}
+CONFIRM_CHOICES = ("yes",)      # the hand override ("I know it went through"); empty means the mail decides
+BACKED_SOURCES = ("mail", "seed")
+
+
+def _evidence_event(e):
+    return {"key": e["key"], "date": e.get("date", ""), "kind": e.get("kind"),
+            "label": EVENT_LABEL.get(e.get("kind"), e.get("kind")), "subject": e.get("subject", ""),
+            "link": e.get("link", ""), "uncertain": bool(e.get("uncertain")),
+            "matched": (e.get("matched") or {}).get("why", "")}
+
+
+def evidence(a):
+    """Which email confirms that application `a` happened.
+
+    -> {"confirmed", "by", "step", "label", "event", "steps", "receipt", "auto"}
+       by       "mail" when an email is filed under it, "hand" when you marked it confirmed and no email
+                is, "" when nothing confirms it. Your own report is not an email.
+       step     how far its mail goes: "ended", "progress" or "received"; "" without mail
+       steps    {step: the email that shows it}: the first confirmation, the latest of the rest
+       event    the email for `step`
+       receipt  a confirmation itself is on file, not only later mail
+       auto     that email was filed here by confirm.reconcile, not when it arrived (its "matched" says why)
+    """
+    evs = [e for e in a.get("events") or [] if e.get("source", "mail") in BACKED_SOURCES]
+    steps = {}
+    for e in evs:
+        step = EVIDENCE_STEP.get(e.get("kind"))
+        if step is None:
+            continue
+        if step == "received" and step in steps:
+            continue                                  # the first confirmation
+        steps[step] = e                               # the latest of the rest (events are in date order)
+    top = next((s for s in reversed(EVIDENCE_STEPS) if s in steps), "")
+    hand = (a.get("manual") or {}).get("confirm") in CONFIRM_CHOICES
+    ev = steps.get(top)
+    return {"confirmed": bool(top) or hand, "by": "mail" if top else ("hand" if hand else ""), "step": top,
+            "label": EVIDENCE_LABEL.get(top, ""), "event": _evidence_event(ev) if ev else None,
+            "steps": {k: _evidence_event(v) for k, v in steps.items()}, "receipt": "received" in steps,
+            "auto": bool(ev and ev.get("matched")), "hand": hand}
+
+
 def derive(a, today=None):
+    r = _derive(a, today)
+    r["confirmed"] = r["evidence"]["confirmed"]
+    return r
+
+
+def _derive(a, today=None):
     evs = a.get("events", [])
     man = a.get("manual") or {}
     auto_stage = "applied"
@@ -487,12 +655,14 @@ def derive(a, today=None):
         "stage_manual": bool(man.get("stage")), "status_manual": bool(man.get("status")),
         "stage_date": stage_date, "applied": applied, "last": last, "quiet_days": quiet,
         "ended": (rejections[-1]["date"] if rejections else "") if status == "rejected" else "",
-        "confirmed": bool(applied_evs), "uncertain": any(e.get("uncertain") for e in evs),
+        "confirmed": None, "uncertain": any(e.get("uncertain") for e in evs),
         "events": [{"key": e["key"], "date": e.get("date", ""), "kind": e.get("kind"),
                     "label": EVENT_LABEL.get(e.get("kind"), e.get("kind")), "subject": e.get("subject", ""),
                     "link": e.get("link", ""), "uncertain": bool(e.get("uncertain")), "platform": e.get("platform", ""),
-                    "source": e.get("source", "mail"), "work_auth": e.get("work_auth") or ""} for e in evs],
+                    "source": e.get("source", "mail"), "work_auth": e.get("work_auth") or "",
+                    "matched": (e.get("matched") or {}).get("why", "")} for e in evs],
         "work_auth_manual": man.get("work_auth") or "",
+        "evidence": evidence(a), "lookup": a.get("lookup") or None,
     }
 
 
@@ -588,8 +758,11 @@ def totals(d, today=None):
     rows = [derive(a, today) for a in d["apps"]]
     t = {"applications": len(rows), "rejected": 0, "active": 0, "withdrawn": 0, "closed": 0,
          "waiting": 0, "in_progress": 0, "reached_oa": 0, "reached_interview": 0, "offers": 0,
-         "rejection_emails": 0, "heard_back": 0}
+         "rejection_emails": 0, "heard_back": 0, "confirmed": 0, "unconfirmed": 0, "confirmed_by_hand": 0}
     for r in rows:
+        ev = r["evidence"]
+        t["confirmed" if ev["confirmed"] else "unconfirmed"] += 1
+        t["confirmed_by_hand"] += 1 if ev["by"] == "hand" else 0
         t[r["status"]] = t.get(r["status"], 0) + 1
         idx = STAGES.index(r["stage"]) if r["stage"] in STAGES else 0
         if r["status"] == "active":
@@ -674,6 +847,14 @@ def update(d, app_id, fields):
             man["work_auth"] = v
         else:
             man.pop("work_auth", None)
+    if "confirm" in fields:
+        v = fields["confirm"] or None
+        if v and v not in CONFIRM_CHOICES:
+            raise ValueError("unknown confirm %r" % v)
+        if v:
+            man["confirm"] = v
+        else:
+            man.pop("confirm", None)
     if "note" in fields:
         a["note"] = (fields["note"] or "").strip()
     return a
@@ -705,6 +886,7 @@ def move_event(d, key, target_id):
             raise KeyError(target_id)
     ev["uncertain"] = False
     ev["moved"] = True
+    ev.pop("matched", None)
     dst["events"].append(ev)
     dst["events"].sort(key=lambda e: e.get("date", ""))
     d["seen"][key] = dst["id"]
@@ -719,10 +901,15 @@ def merge(d, src_id, dst_id):
         raise KeyError(src_id)
     for e in src["events"]:
         e["uncertain"] = False
+        if e.get("source", "mail") in BACKED_SOURCES:
+            e["moved"] = True              # filed by hand: confirm.reconcile never moves it again
+            e.pop("matched", None)
         dst["events"].append(e)
         d["seen"][e["key"]] = dst["id"]
     dst["events"].sort(key=lambda e: e.get("date", ""))
     if not dst.get("role") and src.get("role"):
         dst["role"] = src["role"]
+    if src.get("counted_on") and not dst.get("counted_on"):
+        dst["counted_on"] = src["counted_on"]
     d["apps"] = [x for x in d["apps"] if x["id"] != src_id]
     return dst

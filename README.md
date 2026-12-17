@@ -17,9 +17,9 @@ living somewhere else, and no reliable answer to "how many applications are actu
 three in one place, on one machine, with no account and no server.
 
 There is no web server and no localhost port. The network is used for three things, each started by a
-button: the IMAP connection to Gmail (Check mail); on the Jobs tab, Prepare downloads the public
-SimplifyJobs listing file from GitHub and then opens each new row's posting page once to read its pay,
-its sponsorship line, whether it is still open and, on Workday or Oracle Cloud, the skills it asks for;
+button: the IMAP connection to Gmail (Check mail); on the Jobs tab, Prepare downloads two public listing
+files from GitHub, SimplifyJobs's and Speedyapply's, and then opens each new row's posting page once to read
+its pay, its sponsorship line, whether it is still open and, on Workday or Oracle Cloud, the skills it asks for;
 and, only if you set an API key, requests to the Anthropic API: when you ask for a posting to be checked
 or a letter drafted, and during Check mail for the few job emails the rules cannot read with confidence
 (see [Privacy](#privacy)).
@@ -54,10 +54,15 @@ The window is the whole app; the old `today` command-line entry point is gone.
   hide items.
 - **Applications** — one record per application, kept permanently in `applications.json`. Totals, a per-week
   chart, and each application's stage: Applied → Assessment → Assessment done → Interview → Offer, or
-  Rejected. Open one to see its emails, move a mis-attached email, merge duplicates, override the stage or
-  status, say whether a rejection was over a visa, add a note, or delete it so rescans don't bring it back.
+  Rejected. The list comes in two parts. "No email yet" comes first: the ones you reported that nothing
+  backs, each with what Check mail looked for and any likely match. "Confirmed" holds the applications
+  that have their mail, each with a chip that says how far it goes: received, in process, or ended. Open one to see its emails, move a mis-attached email, merge duplicates, confirm it by hand,
+  override the stage or status, say whether a rejection was over a visa, add a note, or delete it so
+  rescans don't bring it back. [Matching mail to applications](#matching-mail-to-applications) explains
+  how an email finds its application.
 - **Mail accounts** — add an account with a Google app password, tested over IMAP and saved to the Keychain.
-- **Jobs** — a numbered batch of postings from the SimplifyJobs Summer 2027 list: new since you last looked,
+- **Jobs** — a numbered batch of postings from the SimplifyJobs Summer 2027 list and Speedyapply's 2027 AI
+  internships: new since you last looked,
   not already applied to, and not ruled out by the listing's own tags. Each row shows the city picked from a
   multi-city posting, the resume variant that fits, an eligibility color with the sentence it rests on, and
   why it ranked where it did. Work down the list, type how far you got ("applied through 13"), and those go
@@ -75,8 +80,9 @@ App passwords), tests it over IMAP and stores it in the macOS Keychain under the
 scan connects to `imap.gmail.com`, searches recent mail with Gmail's query syntax, and classifies what it
 reads, in an order that settles the mail that mentions two things:
 
-- **REJ** — rejections, whatever else the mail mentions. A conditional "if you're not selected…" inside an
-  application confirmation does not count.
+- **REJ** — rejections, whatever else the mail mentions. A rejection phrase inside a conditional sentence
+  ("if you're not selected…", "should we not move forward…") does not count, however long the sentence
+  runs, so a confirmation that explains what happens next stays a confirmation.
 - **OA** — assessment invitations (HackerRank, Criteria, HireVue, Canditech, CodeSignal and others), including
   an "interview" with nobody on the other end (one-way video, an AI interviewer). Only a sentence that asks
   you something now counts, so a confirmation that describes the assessment that may follow stays a
@@ -85,7 +91,7 @@ reads, in an order that settles the mail that mentions two things:
 - **INTVW** — interview invitations, scheduling requests and confirmations. An invitation that opens by
   thanking you for the assessment is an interview.
 - **NOTE** — other mail with an urgent-looking subject, excluding newsletters and the companies you only buy
-  from.
+  from. A company you buy from can still hire you, so its job mail counts like anyone's.
 - **APPLD** — application confirmations, counted but not listed. A reminder to finish an application you
   never sent, a survey, a job alert or an email check is none of these.
 
@@ -134,22 +140,83 @@ corpus through the same code a scan uses and prints a confusion matrix, the asse
 rejections it missed, deadline accuracy to the minute, and employer and role errors (`--ai` adds the second
 reading). The corpus is your own mail, so it lives in `jobs-data/mailcases/` and never in the repository.
 
+## Matching mail to applications
+
+An application is confirmed when an email sits under it. A confirmation says it was received. An
+assessment, an interview or an offer says it is in process. A rejection says it ended. Your own
+report is not an email, so an application you report from the Jobs tab ("applied through 13") waits under
+"No email yet" until its mail is filed with it.
+
+That mail often lands somewhere else first. A confirmation can come signed with a parent company's name,
+describe the role in its own words, or join the record of an earlier application at the same employer.
+After every Check mail, and when you click "Match emails now", `confirm.py` files the mail already on hand
+where it belongs:
+
+- The same posting reported twice joins the record that has its mail.
+- An email that names a posting number ("#10431", "Job number: 200118847") goes to the application whose
+  posting link carries that number.
+- A record that holds only mail joins your report when the employer, the role and the dates agree. The
+  employer agrees by the same name, by the name in the posting link (`jobs.lever.co/<name>/…`,
+  `<name>.wd3.myworkdayjobs.com`), by two shared words in the names, or by a role that spells the name
+  out. Roles are compared without the employer's name, places, degrees and years. A confirmation has to
+  come between a week before the report and three weeks after; later mail can come up to five months
+  after.
+- A single email leaves a record that mixes several applications when its role fits your report clearly
+  better than that record.
+- A spare confirmation that names no role goes to the report from that day, marked for you to check.
+
+When two applications fit one email about equally, or the roles disagree, nothing moves. The panel offers
+the pair instead: "Same application" files it, and "Not it" stops the offer. Every email filed this way
+carries its reason, shown on its row with a ↺ mark, and "Not this one" sends it back to a record of its
+own. Mail you moved or merged by hand never moves again, and a record you renamed or wrote a note on is
+never merged away.
+
+What still has no email after that is looked for in Gmail at the end of Check mail, one search per
+application. The search uses the employer's names and the name in the posting link, the job words the scan
+searches by, and the days from a week before the report to six weeks after. Its mail is read like any
+other, and only mail about that employer is filed. Each application is looked for once, and once more a
+week after the report if the first look came sooner. Its row then says when Check mail looked and what it
+found. A first or full read of an account skips this step, because it reads all the mail anyway. When you
+know an application went through and no email will come, "Confirm by hand" moves it to the confirmed list,
+and Undo takes that back.
+
 ## Jobs
 
-**Prepare** downloads the listing file (only when it has changed), drops what the metadata proves you
+**Prepare** downloads the listing files (each only when it has changed), drops what the metadata proves you
 cannot take, ranks the rest, and stores the top N as a batch. It never pads: if seven postings are new and
 eligible, the batch has seven rows and says so.
 
+- **Two feeds.** SimplifyJobs's `listings.json`, and the three US internship tables (FAANG+, Quant, Other)
+  in the README of Speedyapply's `2027-AI-College-Jobs`. A req both list is shown once, as SimplifyJobs's
+  row: the two are matched by apply link, because Speedyapply words the same req differently ("... - PhD"
+  in the title, "Five Rings" for "Five Rings Capital"). Speedyapply gives an age instead of a date and has
+  no term, degree or sponsorship column, so its rows are dated by counting the age back from the download,
+  a "PhD" in the title counts as a PhD-only tag, and a title that names no season is taken as Summer 2027
+  and marked so ("Check before applying"); the posting check at Prepare reads the real term. A feed added
+  later has its first sync dated by post date, like the very first sync, so its backlog stays behind the
+  cutoff instead of arriving all at once.
+
 - **Eligibility from metadata.** Term, degree tags, class-standing wording in the title, location, and a
   list of excluded employers. Every posting that is dropped keeps the reason, which is what the search box
-  shows.
+  shows. SimplifyJobs leaves the season blank on many postings ("N/A"), most of them from this round, so a
+  posting with no season counts as Summer 2027, costs a point and is marked "check the season"; the
+  posting check reads the real one. Two kinds stay out: a posting from before July 2026, and a title that
+  names a research program, a fellowship or residency, a co-op, part-time or full-time work, or a new-grad
+  role, since those run year-round or in a school term.
 - **Eligibility colors.** Every row says where its posting stands on work authorization, with the posting's
   own sentence: **green** when it sponsors or welcomes F-1, CPT or OPT students; **yellow** when it will not
   sponsor, which still leaves an internship on CPT; **red** when it requires US citizenship, permanent
   residency or US-person status, needs a security clearance, excludes F-1, CPT or OPT students by name, or
   fails a hard gate (term, degree, graduation window, class standing, location); **gray** when it says
-  nothing. Only red hides a posting. A company that rejected you over sponsorship alone is marked yellow,
-  not banned; one that rejected you over citizenship or a clearance is red.
+  nothing. Every row has its color before you open anything (see Verification). A red row stays in the
+  list, in its place, until you skip it or Prepare again: it does not count, and Applied through passes
+  over it. Unless you skip it, the next Prepare returns it to the pool, whichever choice you make for the
+  other open rows. There it is a candidate like any other: if it still ranks, it comes back, its posting is
+  read again, and it shows red again unless the posting changed. A red row that is closed or at a full cap
+  goes by that rule instead. **Count it anyway** on the row puts it back in the count if you think you are
+  eligible, and from then on it is an open row like any other. A company that rejected you over sponsorship
+  alone is marked yellow, not banned; one that rejected you over citizenship or a clearance is red, and its
+  postings are not offered again.
 - **Application caps.** Some companies take only so many applications. `jobs-data/exclusions.seed.json`
   lists them: a pool shared by several names, a limit, and a fixed period or a rolling window ("three in
   any 30 days"), plus permanent rules such as a citizenship requirement across a company, which count as
@@ -202,18 +269,37 @@ eligible, the batch has seven rows and says so.
   reported before its posting had been read gets the page read once at the next Prepare.
 - **Ranking.** A score is a sum of named parts, shown on every row: the kind of work, the firm's tier, the
   city, and a few one-point adjustments. The tiers are three lists in `jobs/rank.py` worth 6, 4 and 2; a
-  firm on none of them scores 0 there. They are data: moving a name between lists is the whole edit.
-- **Verification is optional and lazy.** The listing file says nothing about sponsorship, citizenship or
-  class standing. With `TODAY_LLM_KEY` set in `.env`, opening a row reads that one posting and checks it,
-  and the answer is cached against the page text. Without the key the tab works the same and marks the
-  batch unverified.
+  firm on none of them scores 0 there. They are data: moving a name between lists is the whole edit. "AI"
+  in a title earns the model-building credit only for engineering or science work: a title that names
+  business or analytics work ("AI Business Strategy & Operations Intern", "AI Education Intern") and no
+  engineer, developer, scientist or researcher ranks with the analytics roles.
+- **Big firms first.** A role at a firm on any tier list comes ahead of every other role, best first, when
+  it is not analytics, evaluation or validation work and scores 6 or more; the rest follow in score order,
+  so a firm on no list fills a batch only once the big-firm roles have run out. Scores do not change: a
+  row placed below a big-firm role that scores less says so in its own line ("after big firms").
+  `big_first` in `DEFAULT_PREFS` holds the thresholds; set it to `None` to rank on score alone. The search
+  box's "number N of M waiting" counts in the same order.
+- **Verification, at Prepare.** The listing file says nothing about sponsorship, citizenship or class
+  standing. With `TODAY_LLM_KEY` set in `.env`, Prepare has the verifier read every open row it has no
+  answer for yet, a few at a time, from the same page fetch that finds the pay, so every row shows sponsors,
+  no sponsorship, not eligible or unclear before you open anything. A row the posting's own words already
+  rule out is not paid for. Answers are cached against the page text, so a carried row is not read twice,
+  and a page that could not be read is tried again at the next Prepare. Opening a row verifies nothing;
+  **Verify** on the row reads it again. Without the key the tab works the same, the colors come from the
+  page by pattern, and the batch is marked unverified.
 - **Cover letters, on request.** An opened row can draft one from the posting. The model first picks the
-  one or two experiences closest to the posting and says why (shown above the draft), then opens with a
-  story from the strongest one. It writes only from `jobs-data/resume.json`: the variant that row picked,
-  then facts from your other variants as backup, never anything on the do-not-cite list. The draft is
-  checked for the things that read as machine-written (dashes, colons and rhetorical questions standing in
-  for sentences, stock phrases, three sentences in a row starting with "I", a closing that restates the
-  opening) and sent back once if it trips. Needs the same `TODAY_LLM_KEY`.
+  one or two experiences closest to the posting and says why (shown above the draft). The letter follows
+  one you wrote and liked, carried in the prompt as its model: "Dear <Company> team,", a plain opening
+  line naming the role, your closest experience in concrete words, how you work and what you would bring
+  to the company, a short close about your degree, and "Sincerely,". It writes only from
+  `jobs-data/resume.json`: the variant that row picked, then facts from your other variants as backup,
+  never anything on the do-not-cite list. The draft is checked for the things that read as
+  machine-written (dashes, colons and rhetorical questions standing in for sentences, stock phrases, three
+  sentences in a row starting with "I" in one paragraph, a closing that restates the opening, more than two
+  figures, and the marks of a report: never saying what you want before the close, "the posting" or "the
+  work was" in place of the company and what you did) and sent back once if it trips. Lines in your own
+  words in `jobs-data/about-me.txt`, one per line, give it a true reason to want the role. Needs the same
+  `TODAY_LLM_KEY`.
 - **Save to document.** Writes the draft into `~/Documents/applications/Cover Letter.docx` (or
   `TODAY_LETTER_DOC`), keeping that file's own margins, fonts and styles, and always keeps a copy in
   `letters/` in the data folder, so a draft is never lost. The tab says whether the document can be written.
@@ -234,7 +320,8 @@ plans.py  daily.py  deadlines.py  inbox.py    one feature each, public surface i
 mail.py        IMAP, classifier, scan; the only module that touches mail credentials
 mailai.py      the model's second reading of ambiguous job mail (subject, sender domain, date, trimmed body)
 mail_eval.py   measures the scan on the private labeled corpus
-tracker.py     applications (applications.json)
+tracker.py     applications (applications.json), and which email confirms each one
+confirm.py     files the mail on hand under the applications you reported, and lists what to look for in Gmail
 report.py      "I applied to X", from the window
 workauth.py    one question, asked of a posting or an email: is this job closed to a visa holder? Pure
 jobs/          the Jobs tab: listings, filters, rank, pay, skills, caps, closed, verify, letter, docxout,

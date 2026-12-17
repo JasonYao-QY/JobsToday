@@ -402,5 +402,45 @@ class UnreadablePage(unittest.TestCase):
         self.assertFalse(v["readable"])
 
 
+class WhatCountsAsAnAnswer(unittest.TestCase):
+    """verify.answered decides which rows Prepare has the verifier read: only a whole answer about a page
+    that was read counts, so a failure is tried again and an answer is never paid for twice."""
+
+    PAGE = {"readable": True, "text": "Summer 2027 internship in New York. " * 20, "error": None}
+
+    def run_verify(self, transport, page=None):
+        cache = {}
+        v = verify.verify({"url": "https://x.test/j", "company": "A", "title": "B"},
+                          verify.LLMVerifier("k", transport=transport),
+                          lambda h, n: cache.get((h, n)), lambda h, n, verdict, url: cache.update({(h, n): verdict}),
+                          fetch=lambda u: page or self.PAGE)
+        return v, cache
+
+    def test_an_answer_counts_and_so_does_its_cached_copy(self):
+        reply = {"content": [{"type": "text", "text": json.dumps({"checks": {}, "summary": "Read."})}]}
+        v, cache = self.run_verify(lambda p: reply)
+        self.assertTrue(verify.answered(v))
+        self.assertTrue(all(verify.answered(c) for c in cache.values()))
+
+    def test_nothing_else_does(self):
+        def down(p):
+            raise urllib.error.URLError("down")
+        failed, cache = self.run_verify(down)
+        self.assertEqual(cache, {})
+        garbled, _ = self.run_verify(lambda p: {"content": [{"type": "text", "text": "no json here"}]})
+        unreadable, _ = self.run_verify(lambda p: self.fail("a page that was not read was sent to the model"),
+                                        page={"readable": False, "text": "", "error": "HTTP Error 403"})
+        null = verify.NullVerifier().verify({}, "")
+        for v in (None, {}, failed, garbled, unreadable, null, dict(null, readable=True, page_hash="h")):
+            self.assertFalse(verify.answered(v), v)
+
+    def test_a_verdict_stored_before_this_was_asked(self):
+        # Verdicts stored on rows in October carry no new field; their own summary says whether they answered.
+        old = {"eligible": True, "readable": True, "page_hash": "h", "summary": "Open to master's students.",
+               "verifier": "llm/claude-haiku-5-5/p2", "cached": False, "error": None}
+        self.assertTrue(verify.answered(old))
+        self.assertFalse(verify.answered(dict(old, summary="Verifier call failed: HTTP 529: Overloaded.")))
+
+
 if __name__ == "__main__":
     unittest.main()

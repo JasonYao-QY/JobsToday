@@ -57,6 +57,94 @@ class Terms(unittest.TestCase):
         self.assertIn("coop", [f["code"] for f in v["flags"]])
 
 
+def NA(title="Software Engineer Intern", posted="2026-10-20", terms=("N/A",), **kw):
+    """A SimplifyJobs row that gives no season, posted on `posted`."""
+    v = V(title=title, terms=terms, **kw)
+    v["posted_date"] = posted
+    return v
+
+
+class NoSeason(unittest.TestCase):
+    """SimplifyJobs leaves the season blank ("N/A") on many postings, most of them this round's. Those are taken
+    as Summer 2027 and flagged, so the posting check reads the real season (his call, 2026-11-17), except
+    research programs, co-ops and part-time work, which run year-round or in a school term, and postings
+    from before the round opened."""
+
+    def test_no_season_is_taken_as_summer_and_flagged(self):
+        for terms in (("N/A",), ()):
+            v = filters.check(one(NA(terms=terms)))
+            self.assertTrue(v["ok"], (terms, v["reasons"]))
+            self.assertIn("term_unstated", [f["code"] for f in v["flags"]])
+            self.assertNotIn("multi_term", [f["code"] for f in v["flags"]])
+
+    def test_research_programs_coops_and_part_time_work_stay_out(self):
+        for title in ("Research Scientist Intern - Robotics", "Research Intern - Data Systems", "Student Researcher",
+                      "AI Fellows Program - ML Systems", "Research Resident", "Software Engineer Co-op",
+                      "Part-Time AI Intern", "Student Worker - Data Analyst", "Data Scientist New Grad"):
+            v = filters.check(one(NA(title=title)))
+            self.assertFalse(v["ok"], title)
+            self.assertEqual(v["reasons"][0]["code"], "term", title)
+            self.assertIn("No season given", v["reasons"][0]["text"], title)
+        self.assertTrue(filters.check(one(NA(title="Research Engineer Intern")))["ok"])
+
+    def test_a_posting_from_before_the_round_stays_out(self):
+        v = filters.check(one(NA(posted="2026-04-10")))
+        self.assertFalse(v["ok"])
+        self.assertIn("before the Summer 2027 round opened", v["reasons"][0]["text"])
+
+    def test_a_stated_season_still_decides(self):
+        self.assertEqual(filters.check(one(NA(terms=("Winter 2026", "N/A"))))["reasons"][0]["text"],
+                         "Not a Summer 2027 posting (Winter 2026).")
+        v = filters.check(one(NA(terms=("Summer 2027", "N/A"))))
+        self.assertTrue(v["ok"])
+        self.assertEqual([f["code"] for f in v["flags"]], [])          # N/A is no second season
+
+    def test_a_variant_that_states_the_season_beside_it_needs_no_flag(self):
+        v = filters.check(one(NA(vid="simplify:a", locs=("NYC",)), V(vid="simplify:b", locs=("Seattle, WA",))))
+        self.assertTrue(v["ok"])
+        self.assertNotIn("term_unstated", [f["code"] for f in v["flags"]])
+
+    def test_the_rule_can_be_turned_off(self):
+        rules = dict(filters.DEFAULT_RULES, unstated_term_since=None)
+        v = filters.check(one(NA()), rules=rules)
+        self.assertEqual(v["reasons"][0]["text"], "Not a Summer 2027 posting (no term).")
+
+
+class FromSpeedyapply(unittest.TestCase):
+    """Speedyapply's rows have no term column (listings.py assumes Summer 2027 and says so) and name a PhD req
+    in the title. The tab must say when the term was assumed, and only then."""
+
+    def setUp(self):
+        with open(os.path.join(os.path.dirname(__file__), "fixtures", "speedyapply_slice.md"), "rb") as f:
+            self.vs = listings.parse(f.read(), "speedyapply-md", asof=1793990000)
+
+    def listing(self, words):
+        return one(next(v for v in self.vs if words in v["title"]))
+
+    def test_an_assumed_term_is_flagged(self):
+        v = filters.check(self.listing("Human Language Models"))
+        self.assertTrue(v["ok"], v["reasons"])
+        self.assertIn("term_assumed", [f["code"] for f in v["flags"]])
+
+    def test_a_term_the_title_names_is_not(self):
+        v = filters.check(self.listing("ERP Intern"))
+        self.assertTrue(v["ok"], v["reasons"])
+        self.assertNotIn("term_assumed", [f["code"] for f in v["flags"]])
+
+    def test_a_simplify_row_beside_it_gives_the_term(self):
+        sa = next(v for v in self.vs if "Human Language Models" in v["title"])
+        simplify = V(company=sa["company"], title=sa["title"], vid="simplify:t1")
+        v = filters.check(one(sa, simplify))
+        self.assertTrue(v["ok"])
+        self.assertNotIn("term_assumed", [f["code"] for f in v["flags"]])
+
+    def test_phd_and_non_summer_rows_are_dropped(self):
+        for words, code in (("Foundation Model Optimization", "degree"), ("Spring 2027", "term")):
+            v = filters.check(self.listing(words))
+            self.assertFalse(v["ok"], words)
+            self.assertEqual(v["reasons"][0]["code"], code, words)
+
+
 class Degrees(unittest.TestCase):
 
     def test_phd_only_tag_dropped(self):

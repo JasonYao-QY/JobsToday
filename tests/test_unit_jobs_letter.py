@@ -30,14 +30,31 @@ Arguments about the line got short once that existed, and the team started askin
 projects that had nothing to do with parcels. That reuse is what I would want my work on your team to earn
 as well.
 
-Earlier, on a small lending team, the work was explaining month-to-month score changes, so partner banks
-could see why a score moved. A score nobody can read is one nobody uses, however good it looks on a chart.
+Earlier, on a small lending team, I explained month-to-month score changes, so partner banks could see
+why a score moved. A score nobody can read is one nobody uses, however good it looks on a chart.
 
 Options data is new to me, and your desk's conventions would be too. Learning from documentation and from
-the people nearby is something I do quickly, and my first week usually has more questions than any after it.
+the people nearby is something I do quickly.
 
 My program finishes in May 2028, and the full summer 2027 term is open for this internship. Thank you for
 reading; I would be glad to talk.
+
+Best,
+Qingyuan Yao"""
+
+# The same kind of facts written as a report: accurate, and cold. Each mark of that is a problem.
+REPORT = """Dear Hiring Team,
+
+The posting describes a data team that checks sensor data before it reaches a model. At a parcel company
+the work was building checks for a sorting line that sent one parcel in twelve to the wrong bin. A units
+mix-up in a shared label service was traced and fixed, and misroutes fell from 8.3 to 0.4 percent.
+
+On a small lending team the task was explaining month-to-month score changes for partner banks. The
+scores were made readable by binning them.
+
+The posting lists Spark, which is not on the resume. The candidate can work the full summer 2027 term.
+
+I would be glad to talk.
 
 Best,
 Qingyuan Yao"""
@@ -103,6 +120,86 @@ class HouseStyle(unittest.TestCase):
         text = swap("fell from 8.3\nto 0.4 percent", "fell by 99.9%")
         self.assertIn("cites something on the do-not-cite list: The 99.9% figure", letter.problems(text, avoid))
 
+    def test_a_report_is_not_a_letter(self):
+        found = letter.problems(REPORT)
+        for want in ("says what he wants", '"the posting"', '"the work"'):
+            with self.subTest(want=want):
+                self.assertTrue(any(want in p for p in found), found)
+
+    def test_a_letter_need_not_say_you(self):
+        """Required until 2026-11-13. The letter he liked names the company and never says "you"."""
+        self.assertEqual(letter.problems(PLAIN), [])
+        self.assertNotRegex(PLAIN.replace("Thank you for your consideration.", ""), r"\b[Yy]ou")
+
+    def test_a_letter_full_of_figures_reads_like_the_resume(self):
+        text = swap("A score nobody can read", "Scores moved 4.2% a month, across 31 banks and 2M+ loans, "
+                    "and 12 of them asked for a 3x faster refresh. A score nobody can read")
+        found = letter.problems(text)
+        self.assertTrue([p for p in found if p.startswith("too many figures (7)")], found)
+        # Years and numbers inside names are not figures.
+        named = swap("A score nobody can read", "AP28, bop24 and A6 ran from 2024 to 2026. A score nobody can read")
+        self.assertFalse([p for p in letter.problems(named) if "figures" in p])
+
+    def test_wanting_it_only_in_the_closing_paragraph_still_reads_as_a_report(self):
+        text = swap("which is the part of\nthat summer I liked most.", "which took most of that summer.")
+        text = swap("That reuse is what I would want my work on your team to earn\nas well.",
+                    "That reuse is what my work on your team should earn as well.", text)
+        self.assertIn("I would be glad to talk", text)
+        found = letter.problems(text)
+        self.assertTrue([p for p in found if "says what he wants" in p], found)
+
+
+# A letter in the shape he chose on 2026-11-13 (version 4): Dear <Company> team, the plain opening line,
+# three paragraphs, Sincerely. Invented company, invented work.
+PLAIN = """Dear Globex team,
+
+I'm excited to apply for the Data Engineering Intern role. At a parcel company last summer, I built
+checks in Python and SQL for the data feeding a sorting line, so bad labels were caught before they
+reached the routing model. I also traced a units mix-up in a shared label service and shipped the fix,
+which gave me a feel for how small data errors turn into real problems for the people downstream.
+
+I enjoy moving from a vague problem to a working tool and then measuring whether it actually helped.
+On a small lending team, I explained month-to-month score changes so partner banks could see why a
+score moved. That taught me to write results for the people who use them. I'd bring the same care to
+Globex's work keeping freight data clean and trustworthy.
+
+I'm currently pursuing a master's in Computer Science at Analytical University and would
+welcome the opportunity to contribute to Globex's data team. Thank you for your consideration.
+
+Sincerely,
+Qingyuan Yao"""
+
+
+class TheShapeHeChose(unittest.TestCase):
+    """Version 4: the letter he wrote and liked is the model, and the checks stop fighting it."""
+
+    def test_a_letter_in_that_shape_is_clean(self):
+        self.assertEqual(letter.problems(PLAIN), [])
+
+    def test_the_plain_opening_and_close_are_not_stock(self):
+        for ok in ("I'm excited to apply for the Data Engineering Intern role.",
+                   "I am excited to apply for this role.", "would welcome the opportunity"):
+            with self.subTest(ok=ok):
+                self.assertFalse(any("stock" in p for p in letter.problems(body_with(ok))))
+
+    def test_the_i_run_resets_at_a_paragraph(self):
+        # PLAIN's second paragraph ends with "I'd", and the third starts with "I'm": two paragraphs, no run.
+        self.assertFalse([p for p in letter.problems(PLAIN) if "in a row" in p])
+        three = PLAIN.replace("On a small lending team, I explained", "I worked on a lending team. I explained")
+        three = three.replace("That taught me", "I learned", 1)
+        self.assertTrue([p for p in letter.problems(three) if "in a row" in p])
+
+    def test_the_prompt_carries_his_letter_and_its_shape(self):
+        self.assertEqual(letter.PROMPT_VERSION, 4)
+        self.assertIn("Dear Northlake Health team,", letter.SYSTEM)
+        self.assertIn("Sincerely,", letter.SYSTEM)
+        self.assertIn("I'm excited to apply for the <role>", letter.SYSTEM)
+        self.assertIn("170 to 230 words", letter.SYSTEM)
+        # His letter breaks two of his own rules, and the checks still catch exactly those two.
+        found = letter.problems(letter.EXAMPLE)
+        self.assertEqual(len(found), 2, found)
+        self.assertTrue(any("colon" in p for p in found) and any("parallel" in p for p in found))
+
 
 class TheAnswer(unittest.TestCase):
 
@@ -154,7 +251,7 @@ class TheWriter(unittest.TestCase):
         self.assertIn("Any GPA figure", user)
         self.assertEqual(sent[0]["model"], "claude-opus-5-5")
         self.assertGreaterEqual(sent[0]["max_tokens"], 8000)       # room to think and still finish
-        self.assertEqual((out["problems"], out["retried"], out["prompt"]), ([], False, 2))
+        self.assertEqual((out["problems"], out["retried"], out["prompt"]), ([], False, letter.PROMPT_VERSION))
         self.assertEqual(out["picks"], [{"experience": "error study", "why": "same work."}])
         self.assertEqual(out["text"], CLEAN)
 
@@ -185,7 +282,7 @@ class MoreTells(unittest.TestCase):
                 self.assertIn("dash", " ".join(letter.problems(body_with(bad))))
 
     def test_stock_openers_and_filler(self):
-        for bad in ["I am excited to apply for this role.",
+        for bad in ["I am thrilled to apply for this role.",
                     "I am writing to express my interest in the position.",
                     "I am deeply passionate about distributed systems.",
                     "My background aligns perfectly with your needs."]:
@@ -319,6 +416,55 @@ class WithoutThePosting(unittest.TestCase):
         user = self._prompt_for("")
         self.assertIn("could not be read", user)
         self.assertIn("do not describe what the company does", user.lower())
+
+
+class AReasonAndARewrite(unittest.TestCase):
+    """Lines about him reach the prompt after the facts and before the posting, and a rewrite is asked to stay
+    a letter. The transport is fake, as above."""
+
+    def run_writer(self, answers, profile=PROFILE):
+        sent = []
+
+        def transport(payload):
+            sent.append(payload)
+            return {"content": [{"type": "text", "text": answers[min(len(sent), len(answers)) - 1]}]}
+        out = letter.Writer("test-key", transport=transport).write(
+            {"company": "Globex", "title": "Data Scientist Intern", "city": "NYC", "url": ""},
+            "We want someone who checks data before it reaches a model.", profile, "Data")
+        return out, sent
+
+    def test_lines_about_him_go_after_the_facts_and_before_the_posting(self):
+        profile = dict(PROFILE, about_him=["Moved from payments work toward robotics."])
+        out, sent = self.run_writer([json.dumps({"picks": [], "letter": CLEAN})], profile)
+        user = sent[0]["messages"][0]["content"]
+        self.assertIn("- Moved from payments work toward robotics.", user)
+        self.assertLess(user.index("Backup facts"), user.index("About him"))
+        self.assertLess(user.index("About him"), user.index("Posting text:"))
+
+    def test_without_lines_about_him_there_is_no_such_block(self):
+        out, sent = self.run_writer([json.dumps({"picks": [], "letter": CLEAN})])
+        self.assertNotIn("About him", sent[0]["messages"][0]["content"])
+
+    def test_the_rewrite_request_asks_to_keep_it_a_letter(self):
+        bad = swap("Most of my time", "Moreover, most of my time")
+        out, sent = self.run_writer([json.dumps({"picks": [], "letter": bad}),
+                                     json.dumps({"picks": [], "letter": CLEAN})])
+        self.assertIn("without making it colder", sent[1]["messages"][-1]["content"])
+
+
+class TheFileAboutHim(unittest.TestCase):
+
+    def test_about_me_beside_the_resume_file_is_read_and_comments_skipped(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, letter.PROFILE_NAME)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"shared": [], "variants": {"SWE": []}}, f)
+            self.assertEqual(letter.about_him(letter.load_profile(path)), [])
+            with open(os.path.join(d, letter.ABOUT_NAME), "w", encoding="utf-8") as f:
+                f.write("# why I do this work\n\n- Started in payments.\nWants to build models next.\n")
+            self.assertEqual(letter.about_him(letter.load_profile(path)),
+                             ["Started in payments.", "Wants to build models next."])
 
 
 if __name__ == "__main__":

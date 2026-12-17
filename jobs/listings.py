@@ -14,14 +14,24 @@ same role as several rows for different cities (Optiver SWE Intern is three
 rows: Chicago, Austin, London), and a single row can list several cities
 including non-US ones. Keeping the variants lets the ranker pick the
 preferred city *and its own apply link* instead of whichever row came first.
+
+Two feeds since 2026-11-06 (his call): SimplifyJobs, read first, and
+Speedyapply's 2027 AI internships. A later feed's row whose apply link an
+earlier feed already has is the same req listed twice and is dropped
+(load()): Speedyapply words such a req differently, "... - PhD" in the title
+and "Five Rings" for "Five Rings Capital", so company and title alone would
+show it to him a second time.
 """
 
 import datetime
+import hashlib
+import html
 import json
 import os
 import re
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
 __all__ = [
@@ -30,19 +40,30 @@ __all__ = [
     "load_cached",
     "cache_info",
     "parse",
+    "link_key",
     "normalize_location",
     "dedupe",
     "load",
 ]
 
 
-# Every feed this module knows how to read. Only Simplify today; Speedyapply
-# and vanshb03 are candidates (proposal §3.5), and each would add a parser.
+# Every feed this module knows how to read, in the order they are read: a
+# later feed's row is dropped when an earlier one has its apply link. vanshb03
+# is still a candidate (proposal §3.5) and would add a parser.
+#   file  the cache file's name; feed + ".json" when not given
 FEEDS = {
     "simplify": {
         "url": "https://raw.githubusercontent.com/SimplifyJobs/"
                "Summer2027-Internships/dev/.github/scripts/listings.json",
         "format": "simplify-json",
+    },
+    # The README's three US internship tables (FAANG+, Quant, Other). The
+    # new-grad and international lists are other files and are not read.
+    "speedyapply": {
+        "url": "https://raw.githubusercontent.com/Speedyapply/"
+               "2027-AI-College-Jobs/main/README.md",
+        "format": "speedyapply-md",
+        "file": "speedyapply.md",
     },
 }
 
@@ -66,6 +87,10 @@ def _atomic_write(path, data):
         except OSError:
             pass
         raise
+
+
+def _cache_path(feed, cache_dir):
+    return os.path.join(cache_dir, FEEDS[feed].get("file") or feed + ".json")
 
 
 def _meta_path(path):
@@ -93,7 +118,7 @@ def fetch(feed, cache_dir, timeout=60, opener=None, now=None):
     a response-like object with .status, .headers and .read().
     """
     spec = FEEDS[feed]
-    path = os.path.join(cache_dir, feed + ".json")
+    path = _cache_path(feed, cache_dir)
     meta = _read_meta(path) if os.path.exists(path) else {}
     req = urllib.request.Request(spec["url"], headers={"User-Agent": _UA})
     if meta.get("etag"):
@@ -138,21 +163,35 @@ def fetch(feed, cache_dir, timeout=60, opener=None, now=None):
 def cache_info(feed, cache_dir):
     """What is on disk for one feed, without reading it: {"cached", "fetched_at", "checked_at"}.
     fetched_at is when the content last changed, checked_at when upstream was last asked."""
-    path = os.path.join(cache_dir, feed + ".json")
+    path = _cache_path(feed, cache_dir)
     meta = _read_meta(path)
     return {"cached": os.path.exists(path), "fetched_at": meta.get("fetched_at"),
             "checked_at": meta.get("checked_at")}
 
 
+def _asof(path):
+    """When the cached copy was downloaded, epoch seconds: the time a feed that
+    gives ages ("12d") instead of dates counts back from."""
+    stamp = _read_meta(path).get("fetched_at")
+    try:
+        return int(datetime.datetime.fromisoformat(stamp).timestamp())
+    except (TypeError, ValueError):
+        pass
+    try:
+        return int(os.path.getmtime(path))
+    except OSError:
+        return None
+
+
 def load_cached(feed, cache_dir):
     """Parsed variants from the cached copy of one feed, [] if none."""
-    path = os.path.join(cache_dir, feed + ".json")
+    path = _cache_path(feed, cache_dir)
     try:
         with open(path, "rb") as f:
             raw = f.read()
     except OSError:
         return []
-    return parse(raw, FEEDS[feed]["format"])
+    return parse(raw, FEEDS[feed]["format"], asof=_asof(path))
 
 
 # --------------------------------------------------------------------------
@@ -388,29 +427,174 @@ def _simplify_variant(r):
     }
 
 
-_PARSERS = {"simplify-json": _simplify_variant}
-
-
-def parse(raw, fmt="simplify-json"):
-    """Feed bytes or text -> list of variant dicts. Bad rows are skipped;
-    unparseable input returns []."""
-    row = _PARSERS.get(fmt)
-    if row is None:
-        return []
+def _simplify_rows(text, asof):
     try:
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8")
-        data = json.loads(raw)
-    except (ValueError, UnicodeDecodeError, TypeError):
+        data = json.loads(text)
+    except (ValueError, TypeError):
         return []
     if not isinstance(data, list):
         return []
     out = []
     for r in data:
-        v = row(r)
+        v = _simplify_variant(r)
         if v is not None:
             out.append(v)
     return out
+
+
+# Speedyapply's README: markdown tables between <!-- TABLE_..._START --> and
+# <!-- TABLE_..._END --> markers, one per section (FAANG+, Quant, Other).
+# Columns are read from each table's own header, since the Other table has no
+# Salary column. Every row is a US internship; the list has no term, degree
+# or sponsorship column, and gives an age ("12d") instead of a date.
+_SA_TABLE = re.compile(r"<!--\s*TABLE(?:_([A-Z]+))?_START\s*-->(.*?)"
+                       r"<!--\s*TABLE(?:_[A-Z]+)?_END\s*-->", re.S)
+_SA_CATEGORY = {"QUANT": "Quant"}           # FAANG+ and Other: it is an AI list
+_SA_HREF = re.compile(r'href="([^"]+)"')
+_SA_TAG = re.compile(r"<[^>]*>")
+_SA_MORE = re.compile(r"\s*\+\d+\s*$")       # "Redmond, WA +1": more cities than it names
+_SA_AGE = re.compile(r"^(\d+)\s*d$")
+_SA_SEASON = re.compile(r"\b(summer|spring|fall|autumn|winter)\b", re.I)
+_SA_YEAR = re.compile(r"\b(20\d\d)\b")
+_SA_PHD = re.compile(r"\b(phd|ph\.d|doctoral|postdoc\w*)(?!\w)", re.I)
+_SA_MBA = re.compile(r"\bmba\b", re.I)
+
+# The term a Speedyapply row is taken to be for when its title names none: the
+# list is "2027 USA AI Internships". The row says it was assumed, so the tab
+# can say so, and the posting check at Prepare reads the real one.
+SA_DEFAULT_TERM = "Summer 2027"
+
+
+def _sa_cells(line):
+    parts = re.split(r"(?<!\\)\|", line.strip())
+    return [p.strip().replace("\\|", "|") for p in parts[1:-1]]
+
+
+def _sa_text(cell):
+    return " ".join(html.unescape(_SA_TAG.sub(" ", cell or "")).split())
+
+
+def _sa_terms(title):
+    """The terms a title names -> (terms, assumed). "Spring/Summer 2027" names
+    both; a season with no year is taken as 2027, and a title that names no
+    season is taken as SA_DEFAULT_TERM (a lone year as summer of that year).
+    assumed is True whenever the title did not name a season and a year."""
+    seasons = []
+    for m in _SA_SEASON.finditer(title):
+        s = m.group(1).title()
+        s = "Fall" if s == "Autumn" else s
+        if s not in seasons:
+            seasons.append(s)
+    years = sorted(set(_SA_YEAR.findall(title)))
+    if not seasons:
+        if not years or years == ["2027"]:
+            return [SA_DEFAULT_TERM], True
+        return ["Summer %s" % y for y in years], True
+    return ["%s %s" % (s, y) for y in (years or ["2027"]) for s in seasons], not years
+
+
+def _sa_degrees(title):
+    """A degree tag from the title, the way SimplifyJobs tags its rows: the list
+    names a PhD req in its title ("... - PhD") where SimplifyJobs tags it."""
+    if _SA_PHD.search(title):
+        return ["PhD"]
+    if _SA_MBA.search(title):
+        return ["MBA"]
+    return []
+
+
+def _speedyapply_rows(text, asof):
+    asof = int(asof if asof is not None else datetime.datetime.now(datetime.timezone.utc).timestamp())
+    out, ids = [], set()
+    for m in _SA_TABLE.finditer(text):
+        category = _SA_CATEGORY.get((m.group(1) or "").upper(), "AI/ML/Data")
+        lines = [l for l in m.group(2).splitlines() if l.strip().startswith("|")]
+        if len(lines) < 3:
+            continue
+        head = [h.lower() for h in _sa_cells(lines[0])]
+        for line in lines[2:]:
+            cells = _sa_cells(line)
+            if len(cells) != len(head):
+                continue
+            row = dict(zip(head, cells))
+            company, title = _sa_text(row.get("company")), _sa_text(row.get("position"))
+            link = _SA_HREF.search(row.get("posting") or "")
+            if not company or not title or not link:
+                continue
+            url = html.unescape(link.group(1)).strip()
+            # The id is the req's link, so a tracking parameter that changes
+            # from one day's list to the next does not make a new variant.
+            vid = "speedyapply:" + hashlib.sha1(link_key(url).encode("utf-8")).hexdigest()[:16]
+            if vid in ids:
+                continue
+            ids.add(vid)
+            age = _SA_AGE.match(_sa_text(row.get("age")))
+            posted = asof - int(age.group(1)) * 86400 if age else asof
+            where = _SA_MORE.sub("", _sa_text(row.get("location")))
+            terms, assumed = _sa_terms(title)
+            out.append({
+                "id": vid,
+                "source": "speedyapply",
+                "company": company,
+                "title": title,
+                "category": category,
+                "url": url,
+                "locations": [normalize_location(where)] if where else [],
+                "terms": terms,
+                "terms_assumed": assumed,
+                "degrees": _sa_degrees(title),
+                "sponsorship": None,
+                "active": True,
+                "visible": True,
+                "posted": posted,
+                "posted_date": _date(posted),
+                "updated": posted,
+            })
+    return out
+
+
+_FORMATS = {"simplify-json": _simplify_rows, "speedyapply-md": _speedyapply_rows}
+
+
+def parse(raw, fmt="simplify-json", asof=None):
+    """Feed bytes or text -> list of variant dicts. Bad rows are skipped;
+    unparseable input returns []. `asof` (epoch seconds, default now) is what
+    a feed that gives ages instead of dates counts back from."""
+    rows = _FORMATS.get(fmt)
+    if rows is None:
+        return []
+    try:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+    if not isinstance(raw, str):
+        return []
+    return rows(raw, asof)
+
+
+# Query parameters that only say where a click came from. Anything else in a
+# link (gh_jid, a Workday or iCIMS id) can be what tells two reqs apart.
+_TRACKING = re.compile(r"^(utm_\w+|ref|refs|source|src|gh_src|lever-source|lever-origin|trk|referrer"
+                       r"|campaign|iis|iisn)$", re.I)
+
+
+def link_key(url):
+    """An apply link reduced to what identifies the req, so two feeds' links
+    for one req compare equal: tracking parameters, the fragment, a trailing
+    slash, "www.", a locale segment ("/en-US") and letter case are dropped.
+    Other parameters stay, because on some sites they are the req: on the live
+    feeds of 2026-11-06 this matched 519 of Speedyapply's 788 rows to a
+    SimplifyJobs link, and no two SimplifyJobs reqs came out the same."""
+    if not isinstance(url, str) or not url.strip():
+        return ""
+    p = urllib.parse.urlsplit(url.strip())
+    query = sorted((k.lower(), v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+                   if not _TRACKING.match(k))
+    host = p.netloc.lower()
+    host = host[4:] if host.startswith("www.") else host
+    path = re.sub(r"^/[a-z]{2}-[a-z]{2}(?=/)", "", p.path.rstrip("/").lower())
+    return host + path + ("?" + urllib.parse.urlencode(query).lower() if query else "")
 
 
 # --------------------------------------------------------------------------
@@ -495,8 +679,15 @@ def dedupe(variants, company_key=None, live_only=True):
 
 
 def load(cache_dir, feeds=None, company_key=None):
-    """Every cached feed, parsed and deduped into listings. No network."""
-    variants = []
+    """Every cached feed, parsed and deduped into listings. No network.
+
+    Feeds are read in FEEDS order. A row whose apply link an earlier feed
+    already lists, open or closed there, is that req listed twice and is
+    dropped: the earlier feed's row stands, with its tags."""
+    variants, links = [], set()
     for feed in feeds or list(FEEDS):
-        variants.extend(load_cached(feed, cache_dir))
+        rows = load_cached(feed, cache_dir)
+        keys = [link_key(v["url"]) for v in rows]
+        variants.extend(v for v, k in zip(rows, keys) if not k or k not in links)
+        links.update(k for k in keys if k)
     return dedupe(variants, company_key=company_key)

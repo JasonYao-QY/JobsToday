@@ -23,7 +23,6 @@ Dates are read on his clock (America/New_York unless TZ says otherwise), as the 
 import datetime as dt
 import json
 import os
-import re
 import sys
 import time
 
@@ -42,18 +41,19 @@ def load(path):
 
 
 def header(case):
-    """The header dict mail.fetch_headers would build. The corpus keeps the sender's address only, so the
-    display name is empty here (a scan has it, which can only help the company reading)."""
+    """The header dict mail.fetch_headers would build. Most corpus cases keep the sender's address only, so
+    their display name is empty here; a case may carry one ("from_name") when the name is what it tests (a
+    recruiter writing under her own name)."""
     sent = dt.datetime.fromisoformat(case["date"].replace("Z", "+00:00"))
-    return {"uid": b"0", "subject": mail.clean_subject(case["subject"]), "from_name": "",
+    return {"uid": b"0", "subject": mail.clean_subject(case["subject"]), "reply": mail.is_reply(case["subject"]),
+            "from_name": case.get("from_name") or "",
             "from_addr": case["from"].lower(), "date": sent.astimezone().date().isoformat(),
             "sent": sent.isoformat(), "msgid": "<%s@corpus>" % case["id"], "unsub": "unsub" in case["flags"]}
 
 
 def body(case):
     """The body as mail.body_text leaves it: runs of spaces collapsed, blank lines dropped."""
-    text = re.sub(r"[ \t\r\f\v]+", " ", case["body"])
-    return re.sub(r"\n\s*\n+", "\n", text).strip()
+    return mail.tidy_text(case["body"])
 
 
 def expected_kind(case):

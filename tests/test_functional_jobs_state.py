@@ -51,6 +51,47 @@ class Schema(Base):
         self.db = sqlite3.connect(":memory:")
 
 
+    def test_a_schema_1_database_is_upgraded_once_and_keeps_every_row(self):
+        """Code from before 'released' wrote this database. Opening it with this code rebuilds `shown` so
+        the new status is allowed, keeps every row exactly as it was, and leaves later opens nothing to do."""
+        self.db.close()
+        os.remove(self.path)
+        v1 = state._SCHEMA.replace(", 'released'", "")
+        self.assertNotEqual(v1, state._SCHEMA)
+        old = sqlite3.connect(self.path, isolation_level=None)
+        old.execute("PRAGMA journal_mode=WAL")
+        old.executescript(v1)
+        old.execute("INSERT INTO meta(k, v) VALUES ('schema', '1')")
+        old.execute("INSERT INTO batches(created_at, requested, since) VALUES (?, 2, 0)", (T0,))
+        for pos, status in ((1, "applied"), (2, "shown")):
+            old.execute("INSERT INTO shown(batch_id, position, listing_key, variant_id, company, title, detail,"
+                        " status) VALUES (1, ?, ?, ?, 'Alder Works', 'Software Engineer Intern', ?, ?)",
+                        (pos, "k%d" % pos, "v%d" % pos, json.dumps({"score": 9}), status))
+        with self.assertRaises(sqlite3.IntegrityError):
+            old.execute("UPDATE shown SET status='released' WHERE position=2")
+        before = old.execute("SELECT * FROM shown ORDER BY position").fetchall()
+        old.close()
+
+        self.db = state.open_db(self.path)
+        self.assertEqual(self.db.execute("SELECT v FROM meta WHERE k='schema'").fetchone()[0],
+                         str(state.SCHEMA_VERSION))
+        self.assertEqual([tuple(r) for r in self.db.execute("SELECT * FROM shown ORDER BY position")], before)
+        state.mark(self.db, 1, [2], "released")
+        self.assertEqual([r["status"] for r in state.batch_rows(self.db, 1)], ["applied", "released"])
+        self.assertIsNotNone(self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='shown_listing'").fetchone())
+        self.assertEqual(self.db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+        with self.assertRaises(sqlite3.IntegrityError):              # the foreign key survived the rebuild
+            self.db.execute("INSERT INTO shown(batch_id, position, listing_key, variant_id, company, title)"
+                            " VALUES (7, 1, 'k', 'v', 'c', 't')")
+        self.db.close()
+        stamp = os.stat(self.path).st_mtime_ns
+        for _ in range(3):
+            state.open_db(self.path).close()
+        self.assertEqual(os.stat(self.path).st_mtime_ns, stamp)
+        self.db = state.open_db(self.path)
+
+
 class Watermark(Base):
 
     def test_first_sync_dates_from_upstream_not_now(self):
@@ -89,6 +130,54 @@ class Watermark(Base):
         state.create_batch(self.db, [row(x)], requested=20, now=T0 + 1)
         state.sync_seen(self.db, [L("acme|swe", ("a1", T0), ("a2", T0))], now=T0 + DAY)
         self.assertEqual(state.new_since(self.db, [x], since=0), [])
+
+
+class FeedsAddedLater(Base):
+    """A feed added after the first sync (Speedyapply, 2026-11-06) must not arrive all at once as new: its
+    first sync is dated by post date, like the very first one, and a posting another feed already lists is
+    not made new by a second list naming it."""
+
+    def first(self, key):
+        return self.db.execute("SELECT MIN(first_seen) FROM variants WHERE listing_key=?", (key,)).fetchone()[0]
+
+    def test_its_backlog_stays_behind_the_cutoff_and_its_recent_postings_are_new(self):
+        state.sync_seen(self.db, [L("acme|swe", ("simplify:a1", T0))], now=T0)
+        state.set_watermark(self.db, T0 + DAY)
+        old = L("beta|ml", ("speedyapply:b1", T0 - 30 * DAY))
+        recent = L("gamma|ml", ("speedyapply:g1", T0 + 5 * DAY))
+        state.sync_seen(self.db, [old, recent], now=T0 + 10 * DAY)
+        self.assertEqual([x["key"] for x in state.new_since(self.db, [old, recent])], ["gamma|ml"])
+
+    def test_a_second_list_naming_a_known_posting_does_not_make_it_new(self):
+        known = L("acme|swe", ("simplify:a1", T0))
+        state.sync_seen(self.db, [known], now=T0)
+        state.set_watermark(self.db, T0 + DAY)
+        both = L("acme|swe", ("simplify:a1", T0), ("speedyapply:a2", T0 + 9 * DAY))
+        state.sync_seen(self.db, [both], now=T0 + 10 * DAY)
+        self.assertEqual(state.new_since(self.db, [both]), [])
+        self.assertEqual(self.first("acme|swe"), T0)
+        # A req it adds there later is another req, so it is new, the way a new city row of the first feed is.
+        later = L("acme|swe", ("simplify:a1", T0), ("speedyapply:a2", T0), ("speedyapply:a3", T0 + 20 * DAY))
+        state.sync_seen(self.db, [later], now=T0 + 20 * DAY)
+        self.assertEqual([x["key"] for x in state.new_since(self.db, [later])], ["acme|swe"])
+
+    def test_after_its_first_sync_it_dates_from_now_like_the_first_feed(self):
+        state.sync_seen(self.db, [L("acme|swe", ("simplify:a1", T0))], now=T0)
+        state.sync_seen(self.db, [L("beta|ml", ("speedyapply:b1", T0))], now=T0 + DAY)
+        state.set_watermark(self.db, T0 + 2 * DAY)
+        late = L("delta|ml", ("speedyapply:d1", T0 - 90 * DAY))    # posted long ago, only just met
+        state.sync_seen(self.db, [late], now=T0 + 3 * DAY)
+        self.assertEqual([x["key"] for x in state.new_since(self.db, [late])], ["delta|ml"])
+
+    def test_a_database_from_before_had_met_simplify_already(self):
+        state.sync_seen(self.db, [L("acme|swe", ("simplify:a1", T0))], now=T0)
+        self.db.execute("DELETE FROM meta WHERE k='synced_feeds'")             # as written before this change
+        state.set_watermark(self.db, T0 + DAY)
+        late = L("omega|swe", ("simplify:o1", T0 - 90 * DAY))
+        state.sync_seen(self.db, [late], now=T0 + 2 * DAY)
+        self.assertEqual([x["key"] for x in state.new_since(self.db, [late])], ["omega|swe"])
+        self.assertEqual(json.loads(self.db.execute("SELECT v FROM meta WHERE k='synced_feeds'").fetchone()[0]),
+                         ["simplify"])
 
 
 def row(x, city="NYC"):
@@ -158,6 +247,22 @@ class Batches(Base):
         state.mark(self.db, bid, [2], "carried")
         self.assertIsNone(state.open_batch(self.db))
         self.assertIsNotNone(state.last_batch(self.db)["closed_at"])
+
+    def test_released_rows_go_back_to_the_pool(self):
+        xs = [L("a|swe", ("a1", T0)), L("b|swe", ("b1", T0)), L("c|swe", ("c1", T0))]
+        state.sync_seen(self.db, xs, now=T0)
+        first = state.create_batch(self.db, [row(x) for x in xs], requested=3, now=T0)
+        state.mark(self.db, first, [1], "applied")
+        second = state.create_batch(self.db, [row(xs[1])], requested=1, now=T0)
+        state.mark(self.db, first, [2], "carried")                   # moved on to a later batch...
+        state.mark(self.db, second, [1], "released")                 # ...and sent back from there
+        state.mark(self.db, first, [3], "released")
+        self.assertIsNone(state.open_batch(self.db))
+        self.assertEqual(state.shown_keys(self.db), {"a|swe"})
+        self.assertEqual([x["key"] for x in state.new_since(self.db, xs)], ["b|swe", "c|swe"])
+        self.assertEqual(state.exclusion_union(self.db), [])        # no longer pending either
+        state.create_batch(self.db, [row(xs[2])], requested=1, now=T0)
+        self.assertEqual(state.shown_keys(self.db), {"a|swe", "c|swe"})   # shown again, retired again
 
     def test_row_detail_merge(self):
         bid = state.create_batch(self.db, [row(L("a|swe", ("a1", T0)))], requested=1, now=T0)

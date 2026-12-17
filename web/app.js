@@ -278,30 +278,31 @@ function renderInbox() {
 
 /* ---------- eligibility colors (one stance per posting row and per application) ---------- */
 // Decided in jobs/batch.py and workauth.py: green sponsors, yellow will not sponsor (CPT still possible),
-// red not eligible (the only one that keeps a posting out), gray unclear. This only draws the chip.
+// red not eligible (the only one that does not count; it stays until Skip or the next Prepare), gray unclear.
+// This only draws the chip.
 const STANCES = ["green", "yellow", "red", "gray"];
 const STANCE_WORD = { green: "sponsors", yellow: "no sponsorship", red: "not eligible", gray: "unclear" };
 const SOURCE_WORD = { posting: "the posting", verifier: "the verifier", rejection: "a rejection", mail: "the mail",
   manual: "you", cap: "the cap list", filter: "the listing" };
 
 function stanceTitle(st) {
-  const lines = [STANCE_WORD[st.stance] + ": " + st.why + (st.kept ? " (you kept it anyway)" : "")];
+  const lines = [STANCE_WORD[st.stance] + ": " + st.why + (st.kept ? " (you count it anyway)" : "")];
   for (const e of st.evidence || []) if (e.text) lines.push("[" + STANCE_WORD[e.stance] + "] “" + e.text + "”" + (e.source ? " (" + (SOURCE_WORD[e.source] || e.source) + ")" : ""));
   return lines.join("\n");
 }
 function stanceChip(st) {
   if (!st) return null;
   return h("span", { class: "ea ea-" + st.stance + (st.kept ? " kept" : ""), title: stanceTitle(st) },
-    STANCE_WORD[st.stance] + (st.kept ? " · kept" : ""));
+    STANCE_WORD[st.stance] + (st.kept ? " · counted" : ""));
 }
 function stanceLegend(note) {
   return h("div", { class: "ealegend" }, ...STANCES.map((k) => h("span", { class: "ea ea-" + k }, STANCE_WORD[k])),
-    h("span", {}, note || "Only red keeps a posting out. Hover a chip for the sentence it rests on."));
+    h("span", {}, note || "Red rows do not count, and Applied through passes over them. Prepare returns any you have not skipped to the pool. Hover a chip for the sentence it rests on."));
 }
 function stanceBlock(st) {
   // The evidence, most severe first, each with where it was read.
   const box = h("div", { class: "evlist" });
-  box.append(h("div", { class: "evhead" }, stanceChip(st), h("span", { class: "selectable" }, st.why + (st.kept ? ". You kept it anyway." : "."))));
+  box.append(h("div", { class: "evhead" }, stanceChip(st), h("span", { class: "selectable" }, st.why + (st.kept ? ". You count it anyway." : "."))));
   for (const e of st.evidence || []) {
     if (!e.text && !e.label) continue;
     box.append(h("div", { class: "evline" }, h("span", { class: "ea ea-" + e.stance + " sm" }, STANCE_WORD[e.stance]),
@@ -327,7 +328,104 @@ const A_FILTERS = [
   ["red", "Not eligible", (a) => !!a.stance && a.stance.stance === "red"],
   ["yellow", "No sponsorship", (a) => !!a.stance && a.stance.stance === "yellow"],
 ];
-S.aFilter = "all"; S.aOpen = null;
+S.aFilter = "all"; S.aOpen = null; S.aConf = "all";
+
+// Which email backs each application is decided in tracker.py (evidence) and confirm.py (filing mail under
+// the applications you reported, and looking in Gmail for the rest); this draws it. An email says one of
+// three things happened: it was received, it is being dealt with (an assessment, an interview, an offer),
+// or it ended (a rejection).
+const STEP_WORD = { received: "Received", progress: "In process", ended: "Ended" };
+const STEP_TIP = { received: "The email saying it was received", progress: "Mail showing it being dealt with: an assessment, an interview or an offer",
+  ended: "The email that ended it" };
+const CONF_VIEWS = [["all", "Both"], ["unconfirmed", "No email yet"], ["confirmed", "Confirmed"]];
+function isConfirmed(a) { return !!(a.evidence && a.evidence.confirmed); }
+
+function lookupText(a) {
+  const lk = a.lookup;
+  if (!lk) {
+    const days = (S.apps && S.apps.lookup_days) || 150;
+    const age = S.st && a.applied ? (Date.parse(S.st.today) - Date.parse(a.applied)) / 864e5 : 0;
+    if (age > days) return "Not looked for in Gmail: Check mail looks only for applications reported in the last " + days + " days.";
+    return "Not looked for in Gmail yet. The next Check mail searches for " + a.company + "'s mail from a week before you reported it.";
+  }
+  return "Check mail looked in Gmail on " + lk.on_fmt + " for " + a.company + "'s mail from " + lk.since_fmt + " to " + lk.until_fmt + ": " +
+    (lk.found ? plural(lk.found, "job email") + " from this employer, none of them clearly this application's." : "nothing about this application.");
+}
+
+function evidenceChip(a) {
+  const ev = a.evidence || {};
+  if (ev.by === "mail") {
+    const e = ev.event || {};
+    const tip = STEP_TIP[ev.step] + ": “" + (e.subject || e.label || "") + "”, " + (e.date_fmt || "") +
+      (ev.auto ? "\nFiled here automatically: " + e.matched + "." : "") + (e.uncertain ? "\nMatched by guess: open the application to check it." : "") + "\nClick to open it in Gmail.";
+    return h("span", { class: "mailchip mc-" + ev.step + (ev.auto ? " auto" : ""), title: tip,
+      onclick: (x) => { x.stopPropagation(); if (e.link) call("open_url", e.link); } }, STEP_WORD[ev.step]);
+  }
+  if (ev.by === "hand") return h("span", { class: "mailchip mc-hand", title: "You marked it confirmed. No email says so." }, "By you");
+  return h("span", { class: "mailchip mc-none", title: lookupText(a) }, "No email");
+}
+
+function confSection(kind, n, first) {
+  if (kind === "confirmed")
+    return h("div", { class: "sect csect" + (first ? " first" : "") }, h("span", {}, "Confirmed · " + n),
+      h("span", { class: "csub" }, "an email from the employer says it was received, is in process, or ended (or you said so yourself)"));
+  return h("div", { class: "sect csect" + (first ? " first" : "") }, h("span", {}, "No email yet · " + n),
+    h("span", { class: "csub" }, "only your own report says you applied"), h("span", { class: "spacer" }),
+    h("button", { class: "linkbtn", title: "File the mail already in Today under these, without the network. Check mail does this too, and also looks in Gmail for each.", onclick: matchApps }, "Match emails now"));
+}
+
+async function matchApps(e) {
+  if (e) e.stopPropagation();
+  const r = await call("apps_match");
+  if (!r) return;
+  toast(r.matched ? "Filed mail under " + plural(r.apps, "application") + ". " + r.unconfirmed + " still with no email." : "Nothing new to match. " + r.unconfirmed + " with no email yet.", false, 4000);
+  loadApps(); refresh(true);
+}
+
+async function afterEdit(msg) { toast(msg); loadApps(); refresh(true); }
+
+function evidenceBlock(a) {
+  const ev = a.evidence || {}, box = h("div", { class: "evbox" });
+  if (ev.by === "mail") {
+    box.append(h("div", { class: "evtitle" }, "Confirmed by email"));
+    for (const k of ["received", "progress", "ended"]) {
+      const e = (ev.steps || {})[k];
+      if (!e) {
+        if (k === "received") box.append(h("div", { class: "evstep" }, h("span", { class: "k" }, STEP_WORD[k]), h("span", { class: "d" }, ""),
+          h("span", { class: "s none" }, "No confirmation email; a later one shows it."), h("span")));
+        continue;
+      }
+      box.append(h("div", { class: "evstep" }, h("span", { class: "k mc-" + k }, STEP_WORD[k]), h("span", { class: "d" }, e.date_fmt),
+        h("span", { class: "s link", title: "Open in Gmail", onclick: () => { if (e.link) call("open_url", e.link); } }, e.subject || e.label),
+        e.matched ? h("button", { class: "ibtn", title: "Not this application's email? It goes to a record of its own and is never matched again.",
+          onclick: async () => { if (await call("app_move_event", e.key, "new")) afterEdit("Moved to a record of its own"); } }, "Not this one") : h("span")));
+      if (e.matched) box.append(h("div", { class: "evwhy selectable" }, (e.uncertain ? "Matched by guess: " : "Filed here automatically: ") + e.matched + "."));
+    }
+    return box;
+  }
+  if (ev.by === "hand") {
+    box.append(h("div", { class: "evtitle" }, "Confirmed by you"),
+      h("div", { class: "evwhy" }, "No email from " + a.company + " is filed under it." + (a.lookup ? " " + lookupText(a) : "")),
+      h("div", { class: "evbar" }, h("button", { class: "btn", onclick: async () => { if (await call("app_confirm", a.id, "")) afterEdit("Back to No email yet"); } }, "Undo")));
+    return box;
+  }
+  box.append(h("div", { class: "evtitle" }, "No email yet"), h("div", { class: "evwhy" }, lookupText(a)));
+  if ((a.suggest || []).length) {
+    box.append(h("div", { class: "evsub" }, "Possibly this application's (they did not fit clearly enough to file on their own):"));
+    for (const s of a.suggest) {
+      box.append(h("div", { class: "sugg" },
+        h("div", { class: "main-col" }, h("div", { class: "selectable" }, h("b", {}, s.company), " · " + (s.role || "role not named")),
+          h("div", { class: "s selectable" }, (s.date_fmt ? s.date_fmt + ": " : "") + "“" + (s.subject || "") + "”. It " + s.why + ".")),
+        s.link ? h("button", { class: "ibtn", title: "Open in Gmail", onclick: () => call("open_url", s.link) }, "Open") : null,
+        h("button", { class: "btn", title: s.key ? "File this email under this application" : "Fold that record into this application",
+          onclick: async () => { if (await (s.key ? call("app_move_event", s.key, a.id) : call("app_merge", s.id, a.id))) afterEdit("Filed under this application"); } }, "Same application"),
+        h("button", { class: "ibtn", title: "Stop offering it here", onclick: async () => { if (await call("app_not_same", a.id, s.ref)) loadApps(); } }, "Not it")));
+    }
+  }
+  box.append(h("div", { class: "evbar" }, h("button", { class: "btn", title: "No email says so, but you know it went through (a portal, a recruiter, a referral). It moves to Confirmed.",
+    onclick: async () => { if (await call("app_confirm", a.id, "yes")) afterEdit("Marked confirmed by you"); } }, "Confirm by hand")));
+  return box;
+}
 
 async function loadApps() {
   const r = await call("apps");
@@ -355,10 +453,12 @@ function renderApps() {
     ["interview", "Reached interview", t.reached_interview, "blue", ""],
     ["offer", "Offers", t.offers, "green", ""],
     ["rejected", "Rejected", t.rejected, "red", t.rejection_emails + " rejection email" + (t.rejection_emails === 1 ? "" : "s")],
+    ["~unconfirmed", "No email yet", t.unconfirmed || 0, "", ((t.confirmed || 0) - (t.confirmed_by_hand || 0)) + " confirmed by email" + (t.confirmed_by_hand ? ", " + t.confirmed_by_hand + " by you" : "")],
   ];
   const tb = $("aTiles"); tb.replaceChildren();
   for (const [f, l, n, cls, sub] of tiles)
-    tb.append(h("div", { class: "tile " + cls, title: "Show these", onclick: () => { S.aFilter = f; renderApps(); } },
+    tb.append(h("div", { class: "tile " + cls, title: "Show these",
+      onclick: () => { if (f.startsWith("~")) { S.aConf = f.slice(1); S.aFilter = "all"; } else S.aFilter = f; renderApps(); } },
       h("div", { class: "n" }, n), h("div", { class: "l" }, l), sub ? h("div", { class: "s" }, sub) : null));
   // chart
   const ch = $("aChart"); ch.replaceChildren();
@@ -388,13 +488,30 @@ function renderApps() {
     : sort === "applied" ? (a, b) => b.applied.localeCompare(a.applied)
     : sort === "stage" ? (a, b) => (STAGE_ORDER[b.stage] - STAGE_ORDER[a.stage]) || (a.status === "active" ? -1 : 1) - (b.status === "active" ? -1 : 1) || b.last.localeCompare(a.last)
     : (a, b) => b.last.localeCompare(a.last));
+  const seg = $("aConf"); seg.replaceChildren();
+  const nConf = { all: rows.length, confirmed: rows.filter(isConfirmed).length };
+  nConf.unconfirmed = rows.length - nConf.confirmed;
+  for (const [k, label] of CONF_VIEWS)
+    seg.append(h("button", { class: S.aConf === k ? "on" : "", title: k === "unconfirmed" ? "Applications only your own report vouches for" : "",
+      onclick: () => { S.aConf = k; renderApps(); } }, label, h("span", { class: "n" }, nConf[k])));
   const box = $("aList"); box.replaceChildren();
   if (r.apps.some((a) => a.stance)) box.append(stanceLegend("Each application's color comes from its posting, its mail, and rejections at that company. Hover for the sentence."));
   if (!rows.length) { box.append(h("div", { class: "empty" }, r.apps.length ? "No applications match." : "No applications yet.")); return; }
-  const shown = rows.slice(0, S.aLimit || 300);
-  for (const a of shown) { box.append(appRow(a)); if (S.aOpen === a.id) box.append(appDetail(a)); }
-  if (rows.length > shown.length)
-    box.append(h("div", { class: "empty" }, h("button", { class: "linkbtn", onclick: () => { S.aLimit = rows.length; renderApps(); } }, "Show all " + rows.length)));
+  // Unconfirmed and confirmed are listed apart, each in the order chosen above. The short list that needs
+  // you comes first, and each part is cut at 300 rows on its own, so a long confirmed list never hides it.
+  const both = S.aConf === "all";
+  let first = true;
+  for (const k of both ? ["unconfirmed", "confirmed"] : [S.aConf]) {
+    const list = rows.filter((a) => isConfirmed(a) === (k === "confirmed"));
+    if (both && !list.length) continue;
+    box.append(confSection(k, list.length, first)); first = false;
+    if (!list.length) { box.append(h("div", { class: "empty" }, k === "confirmed" ? "None of these has an email behind it yet." : "Every one of these has an email behind it.")); continue; }
+    const limit = (S.aLimit || {})[k] || 300;
+    for (const a of list.slice(0, limit)) { box.append(appRow(a)); if (S.aOpen === a.id) box.append(appDetail(a)); }
+    if (list.length > limit)
+      box.append(h("div", { class: "empty" }, h("button", { class: "linkbtn", onclick: () => { S.aLimit = Object.assign({}, S.aLimit, { [k]: list.length }); renderApps(); } },
+        "Show all " + list.length + (k === "confirmed" ? " confirmed" : ""))));
+  }
 }
 
 function stagePill(a) {
@@ -415,7 +532,8 @@ function appRow(a) {
       h("div", { class: "role selectable" + (a.role ? "" : " none") }, a.role || "role not named in the email")),
     a.uncertain ? h("span", { class: "flag", title: "An email here was matched by guess. Open to check it." }, "check") : null,
     a.block ? h("span", { class: "flag ban", title: "This company is on the do-not-apply list: " + a.block.why + ". Open to see why, or to lift it." }, "do not apply") : null,
-    !a.confirmed ? h("span", { class: "flag", style: "color:var(--text2);background:var(--gray-soft)", title: "No confirmation email found; created from a later email" }, "no confirmation") : null,
+    !isConfirmed(a) && (a.suggest || []).length ? h("span", { class: "flag", title: "Mail in Today may be this application's: open it to see and decide." }, "possible match") : null,
+    evidenceChip(a),
     stanceChip(a.stance),
     stagePill(a),
     h("div", { class: "when" }, h("div", {}, when1), when2 ? h("div", { class: "sub" }, when2) : null));
@@ -434,8 +552,8 @@ function appDetail(a) {
     tl.append(h("div", { class: "ev" },
       h("span", { class: "d" }, e.date_fmt),
       h("span", {}, h("span", { class: "stage st-" + (e.kind === "rejection" ? "rejected" : e.kind) }, e.label)),
-      h("span", { class: "s" + (e.link ? " link" : ""), title: e.link ? "Open in Gmail" : "", onclick: () => { if (e.link) call("open_url", e.link); } },
-        e.source === "reported" ? "You reported applying" : e.subject + (e.source === "seed" ? "  (from the first inbox)" : "")),
+      h("span", { class: "s" + (e.link ? " link" : ""), title: e.link ? (e.matched ? "Filed here automatically: " + e.matched + ".\n" : "") + "Open in Gmail" : "", onclick: () => { if (e.link) call("open_url", e.link); } },
+        e.source === "reported" ? "You reported applying" : e.subject + (e.source === "seed" ? "  (from the first inbox)" : "") + (e.matched ? "  ↺" : "")),
       (same.length || a.events.length > 1 || e.uncertain) ? mv : h("span")));
   }
   const co = h("input", { class: "field", value: a.company });
@@ -465,7 +583,7 @@ function appDetail(a) {
     merge = sel;
   }
   return h("div", { class: "detail", onclick: (e) => e.stopPropagation(), onkeydown: (e) => { if (e.key === "Enter" && e.target.tagName === "INPUT") save(); if (e.key === "Escape") { S.aOpen = null; renderApps(); } } },
-    tl, why, a.stance && (a.stance.evidence || []).length ? stanceBlock(a.stance) : null,
+    evidenceBlock(a), tl, why, a.stance && (a.stance.evidence || []).length ? stanceBlock(a.stance) : null,
     h("div", { class: "editgrid" },
       h("label", {}, "Company", co), h("label", {}, "Role", role), h("label", {}, "Stage", stage), h("label", {}, "Status", status),
       h("label", { class: "wide3" }, "Note", note), h("label", {}, "Visa rejection", visa)),
@@ -477,7 +595,7 @@ function appDetail(a) {
 /* ---------- jobs ---------- */
 // Presentation only. What is eligible, the order, what carries over and what counts are decided in jobs/;
 // this tab shows the stored batch and sends back "applied through N", skips and one-row verify requests.
-S.jobs = null; S.jOpen = null; S.jBusy = ""; S.jReport = ""; S.jFloorP = null;
+S.jobs = null; S.jOpen = null; S.jBusy = ""; S.jReport = ""; S.jFloorP = null; S.jLeft = false;
 
 async function loadJobs() {
   const r = await call("jobs_state");
@@ -499,12 +617,25 @@ function jobFacts(j) {
       : lp && lp.found === 0 ? "Nothing new and eligible since the last batch."
       : "No open batch. Prepare lists what is new since the last one."]);
   } else if (open) {
-    out.push(["", plural(open, "row") + " not yet reported. Report how far you got, or skip what you passed on; the rest carries over to the top of the next batch."]);
+    out.push(["", plural(open, "row") + " not yet reported. Report how far you got, or skip what you passed on. At the next Prepare you choose whether the rest carry over, go back to the pool, or are discarded."]);
   }
   const shut = j.rows.filter((r) => r.status === "shown" && isClosed(r)).length;
   if (shut) out.push(["", plural(shut, "posting looks", "postings look") + " closed. They are at the bottom and do not count."]);
+  // Red rows stay where they are until he skips them or the next Prepare returns them to the pool (his call,
+  // 2026-11-23); this says what that means. A capped one is taken out instead, and says so in its own section.
+  const reds = j.rows.filter((r) => r.status === "shown" && !isClosed(r) && !r.capped && r.stance && r.stance.blocked).length;
+  if (reds) out.push(["", reds === 1
+    ? "1 row is not eligible. It does not count, and Applied through passes over it. Unless you skip it, the next Prepare returns it to the pool."
+    : reds + " rows are not eligible. They do not count, and Applied through passes over them. Unless you skip them, the next Prepare returns them to the pool."]);
   if (lp && lp.created && lp.found < lp.requested)
     out.push(["", "Asked for " + lp.requested + ", found " + plural(lp.found, lp.swept ? "eligible posting" : "new eligible posting") + (lp.swept ? " (" + lp.swept + " from the backlog)" : "") + (lp.carried ? " (plus " + lp.carried + " carried over)" : "") + "."]);
+  // What the last Prepare did with the rows that were still open, when he did not carry them over.
+  if (lp && lp.released)
+    out.push(["", "Returned " + plural(lp.released, "row") + " to the pool; " + (lp.back ? lp.back + " made it back into this batch on " + (lp.back === 1 ? "its" : "their") + " score." : "none made it back into this batch.")]);
+  // And the red rows it returned to the pool, whatever he picked (2026-11-23).
+  if (lp && lp.red_released)
+    out.push(["", "Returned " + plural(lp.red_released, "red row") + " to the pool; " + (lp.red_back ? lp.red_back + " came back on " + (lp.red_back === 1 ? "its" : "their") + " score and " + (lp.red_back === 1 ? "was" : "were") + " read again." : "none came back into this batch.")]);
+  if (lp && lp.discarded) out.push(["", "Discarded " + plural(lp.discarded, "row") + " the last batch left open."]);
   // The backlog sweep. What it lets in and how much is left are decided in jobs/batch.py; the count is
   // from the last Prepare, so it is only shown when that Prepare ran with the floor that is set now.
   if (j.sweep_floor != null) {
@@ -546,13 +677,26 @@ function shortPart(p) { return (p.points > 0 ? "+" : "") + p.points + " " + (p.l
 // Whether a posting is still open is decided in jobs/closed.py and kept on the row; this only shows it.
 function isClosed(r) { return !!(r.detail && r.detail.closed && r.detail.closed.state === "closed"); }
 
+// The row's eligibility chip. Prepare has the verifier read every row before it finishes (his call,
+// 2026-11-06), so while it runs a row it has not answered for yet says so, instead of looking "unclear".
+// A row that is red already is not read again, so it shows its chip straight away.
+function jobChip(r) {
+  const j = S.jobs, st = r.stance;
+  if (j.preparing && j.verifier === "llm" && r.status === "shown" && !r.checked && st && st.stance !== "red")
+    return h("span", { class: "ea ea-gray pending", title: "Being read now. Prepare checks every row's eligibility before it finishes." }, "checking…");
+  return stanceChip(st);
+}
+
 function jobRow(r) {
   const j = S.jobs, d = r.detail || {}, live = r.status === "shown", open = S.jOpen === r.position;
   const shut = live && isClosed(r);
+  const red = live && !!(r.stance && r.stance.blocked);       // stays in place until Skip, and does not count
   const parts = (d.parts || []).filter((p) => p.points);
   const state = r.status === "applied" ? h("span", { class: "stage jst-applied" }, "Applied")
     : r.status === "skipped" ? h("span", { class: "stage jst-skipped" }, "Skipped")
-    : d.carried_from != null ? h("span", { class: "stage jst-carried", title: "Unfinished in the previous batch, so it is first in this one" }, "Carried over") : null;
+    : r.status === "released" ? h("span", { class: "stage jst-skipped", title: "Sent back to the pool at a Prepare" }, "To pool")
+    : d.carried_from != null ? h("span", { class: "stage jst-carried", title: "Unfinished in the previous batch, so it is first in this one" }, "Carried over")
+    : d.returned_from != null ? h("span", { class: "stage jst-carried", title: "Sent back to the pool from batch " + d.returned_from + ", then picked again on its score" }, "Back from pool") : null;
   return h("div", { class: "row" + (live ? "" : " ended") + (shut ? " closed" : "") + (open ? " open" : ""), onclick: () => toggleJob(r) },
     h("div", { class: "pos" }, r.position),
     h("div", { class: "main-col" },
@@ -566,9 +710,9 @@ function jobRow(r) {
     d.pay ? h("span", { class: "chip jpay" + (d.pay.source === "estimate" ? " est" : ""), title: d.pay.note }, d.pay.text) : null,
     r.resume ? h("span", { class: "chip", title: "Recommended resume" + (d.resume_why ? ": " + d.resume_why : "") }, r.resume) : null,
     d.backlog ? h("span", { class: "stage jst-backlog", title: "Posted before your cutoff; the backlog sweep let it in on its score" }, "Backlog") : null,
-    stanceChip(r.stance), r.capped && live ? h("span", { class: "stage jst-skipped", title: "This company's application cap is full" }, r.capped) : null, state,
+    jobChip(r), r.capped && live ? h("span", { class: "stage jst-skipped", title: "This company's application cap is full" }, r.capped) : null, state,
     shut ? h("span", { class: "stage jst-skipped", title: d.closed.how }, "Closed (checked " + d.closed.checked + ")") : null,
-    live && r.url ? h("button", { class: shut ? "btn" : "btn primary", title: r.url, onclick: (e) => { e.stopPropagation(); call("open_url", r.url); } }, shut ? "Open" : "Apply") : null);
+    live && r.url ? h("button", { class: shut || red ? "btn" : "btn primary", title: r.url, onclick: (e) => { e.stopPropagation(); call("open_url", r.url); } }, shut || red ? "Open" : "Apply") : null);
 }
 
 function jobDetail(r) {
@@ -583,9 +727,10 @@ function jobDetail(r) {
       kids.push(h("div", { class: "jletter-head" }, h("button", { class: "btn", onclick: async (e) => {
         e.stopPropagation();
         const k = await call("jobs_keep", r.position, !r.stance.kept);
-        if (k) { toast(k.kept ? "Kept: it stays in the batch, still red" : "It will be taken out at the next Prepare"); loadJobs(); refresh(true); }
-      } }, r.stance.kept ? "Let it go at the next Prepare" : "Keep it anyway"),
-        h("span", { class: "meta" }, r.stance.kept ? "You kept this one." : "Red rows leave the batch at the next Prepare.")));
+        if (k) { toast(k.kept ? "Counted: Applied through covers it now, and the chip stays red" : "Not counted: Applied through passes over it again"); loadJobs(); refresh(true); }
+      } }, r.stance.kept ? "Stop counting it" : "Count it anyway"),
+        h("span", { class: "meta" }, r.stance.kept ? "You count this one, so Applied through covers it. It stays until you skip it or report it."
+          : "It does not count, and Applied through passes over it. Unless you skip it, the next Prepare returns it to the pool. Count it anyway if you think you are eligible.")));
   }
   const c = d.closed;
   if (c && c.state === "closed")
@@ -603,15 +748,16 @@ function jobDetail(r) {
   if (flags.length) { kids.push(h("div", { class: "jsect" }, "Check before applying")); for (const f of flags) kids.push(h("div", { class: "selectable" }, f)); }
   kids.push(h("div", { class: "jsect" }, "Posting check"));
   if (j.verifier === "none") kids.push(h("div", {}, "Not verified. Add " + j.key_name + " to .env to have this posting read for sponsorship, citizenship, class standing and graduation window."));
-  else if (!v) kids.push(h("div", {}, S.jBusy || "Not verified yet."));
+  else if (!v) kids.push(h("div", {}, j.preparing ? "Being read with the rest of the batch…" : S.jBusy || "Not read yet. The next Prepare reads it, or press Verify to read it now."));
   else {
     const why = v.error && !(v.summary || "").includes(v.error) ? v.error + " " : "";
     kids.push(h("div", { class: "selectable" }, why + (v.summary || "") + (v.pay ? "  Pay: " + v.pay + "." : "") + (v.cached ? "  (from the cache)" : "")));
     const checks = h("div", { class: "jparts" });
     for (const [k, c] of Object.entries(v.checks || {})) {
       if (c.ok == null && !c.evidence) continue;
-      checks.append(h("span", { class: "pts" }, c.ok === true ? "ok" : c.ok === false ? "no" : "?"),
-        h("span", { class: "selectable" }, k.replace("_", " "), c.evidence ? h("span", { class: "ev" }, c.evidence) : null));
+      checks.append(h("span", { class: "pts" }, c.ok === true || c.overruled ? "ok" : c.ok === false ? "no" : "?"),
+        h("span", { class: "selectable" }, k.replace("_", " "), c.evidence ? h("span", { class: "ev" }, c.evidence) : null,
+          c.overruled ? h("span", { class: "ev" }, "The model said no; it does not count: " + c.overruled + ".") : null));
     }
     if (checks.children.length) kids.push(checks);
   }
@@ -685,20 +831,18 @@ async function draftLetter(position) {
   else toast("Still working on the last request");
 }
 
-// Opening a row is the moment it is verified: one row, never the whole batch, never on render.
+// Opening a row shows it and verifies nothing (his call, 2026-11-06): Prepare has every row read before it
+// finishes, and Verify on a row reads it again. A page that could not be read is left to the next Prepare.
 function toggleJob(r) {
   const opening = S.jOpen !== r.position;
   S.jOpen = opening ? r.position : null;
   renderJobs();
   const j = S.jobs, d = r.detail || {};
   if (!opening || r.status !== "shown" || S.jBusy) return;
-  // Verifying reads the page, and what the page says about skills is kept with the verdict, so a Workday
-  // row is only read for its skills when there is nothing to verify. A page that could not be read is
-  // left to the next Prepare, which tries it again; opening the row does not.
-  // Verifying and reading the skills also ask whether the posting is still open. Otherwise opening a row
-  // asks on its own: always for a row shown closed, and at most once a day for the rest.
-  if (j.verifier === "llm" && !d.verdict) verifyJob(r.position);
-  else if (r.skills_form && j.letter_profile && (d.skills || {}).read == null) readSkills(r.position);
+  // A Workday or Oracle row whose skills were never set against its posting is read for them; that also
+  // asks whether the posting is still open. Otherwise opening a row asks that on its own: always for a row
+  // shown closed, and at most once a day for the rest.
+  if (r.skills_form && j.letter_profile && (d.skills || {}).read == null) readSkills(r.position);
   else if (r.url && (isClosed(r) || !d.closed || d.closed.checked !== iso(new Date()))) checkJob(r.position);
 }
 
@@ -729,9 +873,13 @@ function renderJobs() {
   const fl = $("jFloor");
   fl.disabled = !!S.jBusy;
   if (document.activeElement !== fl && !S.jFloorP) fl.value = j.sweep_floor == null ? "" : j.sweep_floor;
-  $("jReport").disabled = !open || !!S.jBusy;
+  $("jReport").disabled = !open || !!S.jBusy || !!S.jReporting;
   $("jThrough").max = j.rows.length || 1;
   $("jResult").textContent = S.jReport;
+  if (!open) S.jLeft = false;
+  const left = $("jLeft");
+  left.hidden = !S.jLeft || !!S.jBusy;
+  left.replaceChildren(...(left.hidden ? [] : leftoverChoice(open)));
   $("jClose").replaceChildren(open ? confirmBtn("Close batch", "btn danger", async () => {
     const r = await call("jobs_close_batch");
     if (r) { toast("Skipped " + plural(r.skipped.length, "row")); S.jOpen = null; loadJobs(); refresh(true); }
@@ -740,18 +888,14 @@ function renderJobs() {
   const box = $("jList"); box.replaceChildren();
   if (!j.rows.length) { box.append(h("div", { class: "empty" }, "Nothing to show.")); return; }
   box.append(stanceLegend());
-  // Rows still to act on keep their order; red rows (not kept) are shown apart, below, because they leave
-  // the batch at the next Prepare and do not count.
-  const red = (r) => r.status === "shown" && r.stance && r.stance.blocked;
-  const capped = (r) => r.status === "shown" && !red(r) && !!r.capped;
-  const closed = (r) => r.status === "shown" && !red(r) && !capped(r) && isClosed(r);
+  // Rows keep their order. A red row stays in its place until he skips it or the next Prepare returns it to
+  // the pool (2026-11-23): its chip says not eligible, it does not count, and Applied through passes over it.
+  // Capped and closed rows are shown apart, below.
+  const capped = (r) => r.status === "shown" && !!r.capped;
+  const closed = (r) => r.status === "shown" && !capped(r) && isClosed(r);
   const add = (r) => { box.append(jobRow(r)); if (S.jOpen === r.position) box.append(jobDetail(r)); };
-  for (const r of j.rows) if (!red(r) && !capped(r) && !closed(r)) add(r);
-  const reds = j.rows.filter(red), caps = j.rows.filter(capped), shut = j.rows.filter(closed);
-  if (reds.length) {
-    box.append(h("div", { class: "sect" }, "Not eligible: taken out at the next Prepare (" + reds.length + ")"));
-    for (const r of reds) add(r);
-  }
+  for (const r of j.rows) if (!capped(r) && !closed(r)) add(r);
+  const caps = j.rows.filter(capped), shut = j.rows.filter(closed);
   if (caps.length) {
     box.append(h("div", { class: "sect" }, "Company cap reached: taken out at the next Prepare (" + caps.length + ")"));
     for (const r of caps) add(r);
@@ -830,25 +974,65 @@ function saveFloor() {
 }
 
 async function prepareJobs() {
-  const j = S.jobs, btn = $("jPrepare"), open = j ? j.unreported.length : 0;
-  // His rule: before a new batch, look at the last one. An unfinished batch needs a second, deliberate press.
-  if (open && !btn.dataset.armed) {
-    btn.dataset.armed = "1"; btn.textContent = "Carry " + open + " over?";
-    setTimeout(() => { delete btn.dataset.armed; btn.textContent = "Prepare"; }, 3500);
-    return;
-  }
-  delete btn.dataset.armed; btn.textContent = "Prepare";
-  if (!(await saveFloor())) return;
-  const r = await call("jobs_prepare", $("jN").value);
-  if (!r) return;
+  const j = S.jobs, open = j ? j.unreported.length : 0;
+  // His rule: before a new batch, look at the last one. With rows still open, Prepare asks what happens to
+  // them instead of deciding for him; pressing it again puts the question away.
+  if (open) { S.jLeft = !S.jLeft; renderJobs(); return; }
+  startPrepare("carry");
+}
+
+// leftover: what happens to the open batch's unreported rows, one of jobs/batch.py LEFTOVER.
+async function startPrepare(leftover) {
+  S.jLeft = false;
+  if (!(await saveFloor())) { renderJobs(); return; }
+  const r = await call("jobs_prepare", $("jN").value, leftover);
+  if (!r) { renderJobs(); return; }
   if (r.started) { S.jBusy = "Starting…"; S.jReport = ""; renderJobs(); }
-  else toast("Already working");
+  else { toast("Already working"); renderJobs(); }
+}
+
+// The question Prepare asks while rows are open. Discarding retires them for good, so it takes a second click.
+function leftoverChoice(open) {
+  return [
+    h("span", { class: "q" }, plural(open, "row") + " still open. Before the next batch:"),
+    h("button", { class: "btn", title: "Put them first in the next batch, in the order they are in now", onclick: () => startPrepare("carry") }, "Carry over"),
+    h("button", { class: "btn", title: "Put them back with every other candidate. Each one comes back only if it still ranks; the rest wait for a later batch", onclick: () => startPrepare("release") }, "Return to pool"),
+    confirmBtn("Discard", "btn danger", () => startPrepare("discard")),
+    h("button", { class: "btn", title: "Keep this batch as it is (Esc)", onclick: () => { S.jLeft = false; renderJobs(); } }, "Cancel"),
+  ];
+}
+
+// The toast at the end of a Prepare: what the batch is, then how its rows came out on eligibility.
+function preparedText(p) {
+  const st = p.stances || {}, seen = [];
+  if (st.red) seen.push(st.red + " not eligible");
+  if (st.yellow) seen.push(st.yellow + " no sponsorship");
+  if (p.check_failed) seen.push(p.check_failed + " could not be checked");
+  return preparedBatch(p) + (seen.length ? "  ·  " + seen.join(", ") : "");
+}
+
+function preparedBatch(p) {
+  const bits = [];
+  if (p.carried) bits.push(p.carried + " carried over");
+  if (p.swept) bits.push(p.swept + " from the backlog");
+  if (p.released) bits.push(p.back ? p.back + " of " + p.released + " returned rows picked again" : p.released + " returned to the pool");
+  if (p.red_released) bits.push(p.red_back ? p.red_back + " of " + p.red_released + " red rows picked again" : plural(p.red_released, "red row") + " returned to the pool");
+  if (p.discarded) bits.push(p.discarded + " discarded");
+  if (p.created) return "Batch ready: " + plural(p.rows, "posting") + (bits.length ? ", " + bits.join(", ") : "");
+  if (p.released) return "Returned " + plural(p.released + (p.red_released || 0), "row") + " to the pool. Nothing is eligible for a new batch";
+  if (p.discarded) return "Discarded " + plural(p.discarded, "row") + (p.red_released ? " and returned " + plural(p.red_released, "red row") + " to the pool" : "") + ". Nothing new and eligible";
+  if (p.red_released) return "Returned " + plural(p.red_released, "red row") + " to the pool. " + (p.rows ? "Nothing new; the open batch stands" : "Nothing new and eligible");
+  return p.rows ? "Nothing new; the open batch stands" : "Nothing new and eligible";
 }
 
 async function reportJobs() {
+  if (S.jReporting) return;          // Enter and then a click: one report, not two at once (2026-10-31)
   const n = $("jThrough").value.trim();
   if (!n) { $("jThrough").focus(); return; }
-  const r = await call("jobs_report_through", n);
+  S.jReporting = true; $("jReport").disabled = true;
+  let r;
+  try { r = await call("jobs_report_through", n); }
+  finally { S.jReporting = false; $("jReport").disabled = false; }
   if (!r) return;
   const bits = [plural(r.counted, "application") + " counted"];
   if (r.already_tracked) bits.push(r.already_tracked + " already tracked from mail");
@@ -880,8 +1064,7 @@ window.onJobs = (p) => {
   if (errs.length) toast(errs.join(", "), true);
   else if (p.kind === "letter" && p.letter && p.letter.error) toast(p.letter.error, true);
   else if (p.kind === "check" && p.changed) toast(p.closed.state === "closed" ? "Posting " + p.position + " looks closed now" : "Posting " + p.position + " is open again");
-  else if (p.kind === "prepare")
-    toast(!p.rows ? "Nothing new and eligible" : p.created ? "Batch ready: " + plural(p.rows, "posting") + (p.carried ? ", " + p.carried + " carried over" : "") + (p.swept ? ", " + p.swept + " from the backlog" : "") : "Nothing new; the open batch stands");
+  else if (p.kind === "prepare") toast(preparedText(p));
   loadJobs(); refresh(true);
 };
 
@@ -929,6 +1112,7 @@ window.onScan = (p) => {
     if (S.st) S.st.scanning = false;
     if (p.tracker) toast((errs.length ? "Finished with problems. " : "Mail checked. ") + p.tracker.applications + " applications, " + p.tracker.active + " active, " + p.tracker.rejected + " rejected", !!errs.length);
     if (p.closed && p.closed.length) toast("Added to the do-not-apply list: " + p.closed.join(", ") + ". The Jobs tab shows why.", false, 9000);
+    else if (p.matched && p.tracker) toast("Mail checked. Filed mail under " + plural(p.matched, "application") + " you reported; " + p.tracker.unconfirmed + " still with no email.", false, 6000);
     refresh(true);
   }
 };
@@ -1001,6 +1185,7 @@ function wire() {
     if (e.metaKey && e.key.toLowerCase() === "r") { e.preventDefault(); scan(); return; }
     if (e.metaKey && e.key.toLowerCase() === "n") { e.preventDefault(); setView("plan"); $("qAdd").focus(); return; }
     if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "Escape" && S.jLeft) { S.jLeft = false; renderJobs(); return; }
     if (e.key === "Escape" && (S.editing || S.dailyEdit)) { S.editing = null; S.dailyEdit = null; render(); return; }
     if (S.view !== "plan") return;
     if (e.key === "n") { e.preventDefault(); $("qAdd").focus(); }

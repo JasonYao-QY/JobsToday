@@ -9,7 +9,9 @@ Every posting row and every application gets one of four stances (owner decision
                             internship on CPT is still possible, so a yellow posting stays in the batch.
   red     "not eligible"    US citizenship, permanent residency / green card, a security clearance, an
                             ITAR/EAR "U.S. person" rule, or a posting that EXPLICITLY excludes F-1, J-1, CPT or
-                            OPT students. Only red keeps a posting out of a batch.
+                            OPT students. Only red keeps anything out: a red posting does not count, and
+                            a red rejection bans the company (a red row itself stays in the list until he
+                            skips it, 2026-11-06).
   gray    "unclear"         no statement, an unreadable page, or hedged wording ("may require"). A bare "must
                             be authorized to work in the US" is gray, because CPT is that authorization.
 

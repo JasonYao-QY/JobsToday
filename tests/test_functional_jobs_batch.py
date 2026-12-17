@@ -93,6 +93,36 @@ class BeforeFirstRun(unittest.TestCase):
         self.assertFalse(os.path.exists(batch.DATA_DIR))
 
 
+class BigFirmsFirst(BatchTest):
+    """His call, 2026-11-11: a batch takes the big-firm roles before any other, whatever they score."""
+
+    def test_big_firm_roles_lead_and_the_search_box_counts_the_same_way(self):
+        self.feed([raw("Tiny Co", "Machine Learning Engineer Intern", locs=("San Francisco, CA",)),
+                   raw("General Motors", "Software Engineer Intern", locs=("Detroit, MI",)),
+                   raw("Alder", "Software Engineer Intern", locs=("Denver, CO",))])
+        out = self.prepare(n=2)
+        self.assertEqual(companies(out["rows"]), ["General Motors", "Tiny Co"])
+        moved = out["rows"][1]["detail"]
+        self.assertEqual(moved["score"], sum(p["points"] for p in moved["parts"]))
+        self.assertIn("after big firms", [p["label"] for p in moved["parts"]])
+
+    def test_the_search_box_counts_in_the_batch_order(self):
+        self.feed([raw("Tiny Co", "Machine Learning Engineer Intern", locs=("San Francisco, CA",)),
+                   raw("General Motors", "Software Engineer Intern", locs=("Detroit, MI",)),
+                   raw("Bosch", "Software Engineer Intern", locs=("Detroit, MI",)),
+                   raw("Alder", "Software Engineer Intern", locs=("Denver, CO",))])
+        self.assertEqual(companies(self.prepare(n=1)["rows"]), ["Bosch"])
+        # General Motors waits ahead of Tiny Co, which scores more
+        self.assertIn("number 1 of 3 waiting", batch.why_dropped(self.conn, "General Motors")[0]["text"])
+        self.assertIn("number 2 of 3 waiting", batch.why_dropped(self.conn, "Tiny Co")[0]["text"])
+
+    def test_small_firms_fill_once_the_big_firm_roles_run_out(self):
+        self.feed([raw("Tiny Co", "Machine Learning Engineer Intern", locs=("San Francisco, CA",)),
+                   raw("General Motors", "Software Engineer Intern", locs=("Detroit, MI",)),
+                   raw("Alder", "Software Engineer Intern", locs=("Denver, CO",))])
+        self.assertEqual(companies(self.prepare(n=20)["rows"]), ["General Motors", "Tiny Co", "Alder"])
+
+
 class Status(BatchTest):
 
     def test_status_follows_the_batch(self):
@@ -533,6 +563,39 @@ class Reporting(BatchTest):
         self.assertEqual(self.counter(), 1)
         self.assertEqual(res["daily"]["count"], 1)
 
+    def mail(self, company, role, key):
+        tr = tracker.load(APP_DIR)
+        tracker.ingest_items(tr, [{"key": key, "date": today_str(), "kind": "applied", "company": company,
+                                   "role": role, "title": "Thank you", "account": "me@gmail.com"}])
+        tracker.save(APP_DIR, tr)
+
+    def test_a_row_he_applied_to_elsewhere_closes_itself(self):
+        """2026-11-13: applied on the company's site, the mail scan logged it, and the row still sat open and
+        was carried over. A named confirmation for the same role now reports the row; it counts once."""
+        self.feed([raw("Riot Games", title="Machine Learning Engineer Intern"),
+                   raw("Riot Games", title="Data Engineer Intern"), raw("Globex"), raw("Initech")])
+        first = self.prepare()
+        pos = {r["title"]: r["position"] for r in first["rows"]}
+        self.mail("Riot Games", "Machine Learning Engineering Intern (Masters/PhD)", "a:r1")
+        self.mail("Globex", "", "a:g1")                         # the role is not named: closes nothing
+        self.assertEqual(batch.reconcile_applied(), [pos["Machine Learning Engineer Intern"]])
+        status = {r["title"]: r["status"] for r in state.batch_rows(self.conn, first["batch_id"])}
+        self.assertEqual(status["Machine Learning Engineer Intern"], "applied")
+        self.assertEqual(status["Data Engineer Intern"], "shown")          # another role at Riot stays open
+        self.assertEqual(len(self.apps()), 2)                                 # joined the mail record
+        self.assertEqual(self.counter(), 1)
+        self.assertEqual(batch.reconcile_applied(), [])                      # nothing twice
+
+    def test_prepare_does_not_carry_a_row_he_has_applied_to(self):
+        self.feed([raw("Riot Games", title="Data Engineer Intern"), raw("Globex")])
+        first = self.prepare()
+        self.mail("Riot Games", "Data Engineering Intern", "a:r2")
+        self.feed([raw("Riot Games", title="Data Engineer Intern"), raw("Globex"), raw("Initech")])
+        second = self.prepare(now=NOW + DAY)
+        self.assertEqual(companies(second["rows"]), ["Globex", "Initech"])
+        old = {r["company"]: r["status"] for r in state.batch_rows(self.conn, first["batch_id"])}
+        self.assertEqual(old["Riot Games"], "applied")
+
     def test_reporting_twice_counts_once(self):
         self.twenty()
         batch.report_through(self.conn, 5)
@@ -595,7 +658,7 @@ class Verification(BatchTest):
         self.feed([raw("Alder")])
         out = self.prepare()
         self.assertEqual(out["verifier"], "none")
-        self.assertNotIn("verdict", out["rows"][0]["detail"])           # lazy: nothing verified up front
+        self.assertNotIn("verdict", out["rows"][0]["detail"])           # prepare() verifies nothing itself
 
         def never(url):
             raise AssertionError("fetched a page with no key set")
@@ -604,7 +667,7 @@ class Verification(BatchTest):
         self.assertIn(batch.KEY_NAME, v["summary"])
         self.assertIsNone(batch.open_batch(self.conn)["rows"][0]["detail"]["verdict"]["eligible"])
 
-    def test_with_a_key_one_row_is_verified_on_open_and_cached(self):
+    def test_with_a_key_one_row_is_verified_on_request_and_cached(self):
         os.environ[batch.KEY_NAME] = "sk-test-not-real"
         self.feed([raw("Alder"), raw("Birch")])
         out = self.prepare()
@@ -619,10 +682,10 @@ class Verification(BatchTest):
         self.assertEqual(v["pay"], "$50/hr")
         again = batch.verify_row(self.conn, 1, fetch=page(LONG), transport=transport)
         self.assertTrue(again["cached"])
-        self.assertEqual(len(calls), 1)                                 # the second open cost nothing
+        self.assertEqual(len(calls), 1)                                 # the second request cost nothing
         rows = batch.open_batch(self.conn)["rows"]
         self.assertIs(rows[0]["detail"]["verdict"]["eligible"], False)
-        self.assertNotIn("verdict", rows[1]["detail"])                  # row 2 was never opened
+        self.assertNotIn("verdict", rows[1]["detail"])                  # row 2 was not asked for
         self.assertNotIn("sk-test-not-real", json.dumps(rows) + json.dumps(out) + json.dumps(calls))
 
     def test_verdict_survives_the_carry_over(self):

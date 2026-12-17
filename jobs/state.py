@@ -14,11 +14,17 @@ variant gets a `first_seen` the first time a sync meets it. A batch offers
 listings with a variant first seen after the backlog cutoff (the
 watermark, set once) and never anything already shown. Being shown is
 what retires a listing; the cutoff never moves, so a listing that is
-eligible but misses one batch's cut is offered again in the next. The very first sync has no
+eligible but misses one batch's cut is offered again in the next. The one
+way back from being shown is a release: he sends a row he did not get to
+back to the pool, and its listing is a candidate again like any other
+(shown_keys). The very first sync has no
 history, so it takes first_seen from the upstream post date instead of
 "now": otherwise every months-old posting would look new on day one, which
 is exactly how the first top-20 attempt filled itself with June and August
-postings he had already screened.
+postings he had already screened. The same holds for each feed's first sync:
+a feed added later (Speedyapply, 2026-11-06) has its backlog dated by post
+date too, and a variant of a posting another feed already lists keeps that
+posting's first sight, so a second list naming it does not make it new.
 
 The cutoff was set on the belief that everything before it had been
 screened, and that turned out to be true of about a hundred postings out
@@ -68,7 +74,7 @@ __all__ = [
     "put_verdict",
 ]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -106,7 +112,7 @@ CREATE TABLE IF NOT EXISTS shown (
     resume      TEXT,
     detail      TEXT,                     -- JSON: rank explanation, flags
     status      TEXT NOT NULL DEFAULT 'shown'
-                CHECK (status IN ('shown', 'applied', 'skipped', 'carried')),
+                CHECK (status IN ('shown', 'applied', 'skipped', 'carried', 'released')),
     app_id      TEXT,
     PRIMARY KEY (batch_id, position)
 );
@@ -154,6 +160,53 @@ def _schema_statements():
     return out
 
 
+def _statement(prefix):
+    """The one statement of _SCHEMA that starts with `prefix`."""
+    found = [stmt for stmt in _schema_statements() if stmt.startswith(prefix)]
+    assert len(found) == 1, prefix
+    return found[0]
+
+
+def _upgrade(conn, version):
+    """Bring a database written by older code up to SCHEMA_VERSION. -> the version it is at afterwards.
+
+    1 -> 2  A row can be 'released': he sent it back to the pool instead of carrying it over. SQLite
+            cannot change a CHECK constraint in place, so `shown` is rebuilt the way the SQLite manual
+            says to: with foreign keys off, in one transaction, create the new table, copy every row,
+            drop the old table, rename the new one, rebuild its index, and check the foreign keys
+            before committing. Nothing in a row changes.
+
+    Two connections can arrive here together. The version is read again inside the transaction, so the
+    second one finds the work done and leaves.
+    """
+    if version >= SCHEMA_VERSION:
+        return version
+    conn.execute("PRAGMA foreign_keys=OFF")         # ignored inside a transaction, so it comes first
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            version = int(conn.execute("SELECT v FROM meta WHERE k='schema'").fetchone()["v"])
+            if version < 2:
+                cols = ", ".join(r["name"] for r in conn.execute("PRAGMA table_info(shown)"))
+                conn.execute(_statement("CREATE TABLE IF NOT EXISTS shown ").replace(
+                    "CREATE TABLE IF NOT EXISTS shown ", "CREATE TABLE shown_v2 ", 1))
+                conn.execute("INSERT INTO shown_v2 (%s) SELECT %s FROM shown" % (cols, cols))
+                conn.execute("DROP TABLE shown")
+                conn.execute("ALTER TABLE shown_v2 RENAME TO shown")
+                conn.execute(_statement("CREATE INDEX IF NOT EXISTS shown_listing "))
+                if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise sqlite3.DatabaseError("upgrading jobs.db to schema 2 would break a foreign key")
+                _meta_set(conn, "schema", 2)
+                version = 2
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+    return version
+
+
 def _initialise(conn):
     """Put the database in WAL mode and create the schema, once.
 
@@ -161,7 +214,8 @@ def _initialise(conn):
     thread while the page's poll opens it from the UI thread. Changing the journal mode needs the file
     to itself and does not wait politely, and "is there a schema row? no, insert one" is a race. So an
     already-initialised database is only read here, creation happens in one IMMEDIATE transaction with
-    INSERT OR IGNORE, and a "locked" answer is retried for a few seconds instead of surfacing.
+    INSERT OR IGNORE, and a "locked" answer is retried for a few seconds instead of surfacing. A database
+    written by older code is upgraded here, the first time newer code opens it (_upgrade).
     """
     deadline = time.time() + 10
     while True:
@@ -183,7 +237,7 @@ def _initialise(conn):
                     conn.execute("ROLLBACK")
                     raise
                 row = conn.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
-            return int(row["v"])
+            return _upgrade(conn, int(row["v"]))
         except sqlite3.OperationalError as e:
             if not ("locked" in str(e) or "busy" in str(e)) or time.time() > deadline:
                 raise
@@ -192,7 +246,8 @@ def _initialise(conn):
 
 def open_db(path):
     """Open (creating if needed) the jobs database at `path`. Safe to call from several threads at once,
-    including on a database that does not exist yet. Opening an existing database writes nothing."""
+    including on a database that does not exist yet. Opening an existing database writes nothing, apart
+    from the one-time upgrade of a database older code wrote."""
     d = os.path.dirname(path)
     if d:
         os.makedirs(d, exist_ok=True)
@@ -240,20 +295,59 @@ def _meta_set(conn, k, v):
 # --------------------------------------------------------------------------
 # the seen watermark
 
+def _feed_of(variant_id):
+    """The feed a variant id came from: its prefix ("simplify:<uuid>"). An id
+    without one is from before there was a second feed, so SimplifyJobs."""
+    return variant_id.split(":", 1)[0] if ":" in (variant_id or "") else "simplify"
+
+
+def _feeds_met(conn):
+    """The feeds a sync has met. A database that synced before this was kept
+    had only ever met SimplifyJobs."""
+    raw = _meta_get(conn, "synced_feeds")
+    try:
+        met = set(json.loads(raw)) if raw else set()
+    except ValueError:
+        met = set()
+    if not met and _meta_get(conn, "synced_once") is not None:
+        met = {"simplify"}
+    return met
+
+
 def sync_seen(conn, listings, now=None):
     """Record every variant of every listing. Returns the number new.
 
-    First sync ever: first_seen is the upstream post date (see module
-    docstring). After that: first_seen is now for any id we have not met.
-    Existing rows only get last_seen bumped; first_seen never moves.
+    first_seen is set when a sync first meets a variant, and never moves:
+      the posting's own first sight, for a variant of a posting another feed
+        already lists: a second list naming a posting does not make it new
+      the upstream post date, on its feed's first sync (see the module
+        docstring). The first sync ever is every feed's first; a feed added
+        later has its own, so its backlog stays behind the cutoff
+      now, otherwise
+    Existing rows only get last_seen bumped (and their listing_key kept current).
     """
     now = _now(now)
     with _tx(conn):
-        bootstrap = _meta_get(conn, "synced_once") is None
+        met = _feeds_met(conn)
         before = conn.execute("SELECT COUNT(*) FROM variants").fetchone()[0]
+        have, known = set(), {}              # known: listing_key -> [earliest first_seen, {feeds}]
+        for r in conn.execute("SELECT id, listing_key, first_seen FROM variants"):
+            have.add(r["id"])
+            k = known.setdefault(r["listing_key"], [r["first_seen"], set()])
+            k[0] = min(k[0], r["first_seen"])
+            k[1].add(_feed_of(r["id"]))
+        feeds = set()
         for x in listings:
             for v in x["variants"]:
-                first = (v.get("posted") or now) if bootstrap else now
+                feed = _feed_of(v["id"])
+                feeds.add(feed)
+                first = now
+                if v["id"] not in have:
+                    seen = known.get(x["key"])
+                    if seen and feed not in seen[1]:
+                        first = seen[0]
+                    elif feed not in met:
+                        first = v.get("posted") or now
                 conn.execute(
                     "INSERT INTO variants(id, listing_key, company, title, posted,"
                     " first_seen, last_seen) VALUES (?,?,?,?,?,?,?)"
@@ -262,8 +356,9 @@ def sync_seen(conn, listings, now=None):
                     (v["id"], x["key"], v["company"], v["title"],
                      v.get("posted") or 0, first, now))
         new = conn.execute("SELECT COUNT(*) FROM variants").fetchone()[0] - before
-        if bootstrap:
+        if _meta_get(conn, "synced_once") is None:
             _meta_set(conn, "synced_once", now)
+        _meta_set(conn, "synced_feeds", json.dumps(sorted(met | feeds)))
         _meta_set(conn, "last_sync", now)
     return new
 
@@ -285,7 +380,8 @@ def set_watermark(conn, ts):
 
 def new_since(conn, listings, since=None):
     """The listings with at least one variant first seen after `since`
-    (default: the watermark) and never shown in any batch. Order kept."""
+    (default: the watermark) and not retired by a batch (shown_keys). Order
+    kept."""
     since = watermark(conn) if since is None else since
     shown = shown_keys(conn)
     fresh = {r["listing_key"] for r in conn.execute(
@@ -295,7 +391,7 @@ def new_since(conn, listings, since=None):
 
 def backlog(conn, listings):
     """The listings the cutoff holds back: every variant first seen at or
-    before the watermark, and never shown in any batch. Together with
+    before the watermark, and not retired by a batch (shown_keys). Together with
     new_since() this covers every listing not yet shown, with no overlap.
     Order kept. Empty when no watermark is set, because then nothing is
     held back."""
@@ -325,7 +421,11 @@ def set_sweep_floor(conn, floor):
 
 
 def shown_keys(conn):
-    return {r["listing_key"] for r in conn.execute("SELECT DISTINCT listing_key FROM shown")}
+    """The listings a batch has retired: every listing with a row that still stands. Two kinds of row do
+    not count. A carried row's listing moved on to a later batch, whose row speaks for it. A released row
+    went back to the pool, so its listing is a candidate again until a batch shows it once more."""
+    return {r["listing_key"] for r in conn.execute(
+        "SELECT DISTINCT listing_key FROM shown WHERE status NOT IN ('carried', 'released')")}
 
 
 # --------------------------------------------------------------------------
@@ -388,9 +488,11 @@ def mark(conn, batch_id, positions, status, app_ids=None):
     applied  he applied (app_id links the tracker record)
     skipped  he said no; retired for good
     carried  unfinished here, moved to the top of a later batch (batch.py)
+    released unfinished here, sent back to the pool: a candidate again, and in a later batch only if it
+             still ranks (batch.py)
 
     A batch closes when nothing in it is left at 'shown'."""
-    if status not in ("shown", "applied", "skipped", "carried"):
+    if status not in ("shown", "applied", "skipped", "carried", "released"):
         raise ValueError(status)
     app_ids = app_ids or {}
     with _tx(conn):

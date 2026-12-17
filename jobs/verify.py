@@ -10,6 +10,10 @@ Shape:
   NullVerifier            says "unknown" to everything; free; the default
   LLMVerifier             asks a model; the API key lives here and nowhere else
   verify(...)             fetch, hash, look up the cache, call, store
+  answered(verdict)       whether a stored verdict is the verifier's answer, or a row
+                          still to be read (nothing yet, an unreadable page, a failed call)
+  gate_overruled(...)     why a failed graduation or term gate does not stand on its own
+                          quote, or None when it does
 
 The cache is keyed on a hash of the *fetched text* plus the verifier's
 identity (implementation, model, prompt version), so an edited posting or a
@@ -50,6 +54,8 @@ __all__ = [
     "page_text",
     "text_hash",
     "verify",
+    "answered",
+    "gate_overruled",
 ]
 
 CHECKS = ("term", "degree", "graduation", "class_standing", "sponsorship",
@@ -261,6 +267,11 @@ class NullVerifier(Verifier):
 # name is half of the cache key, so every cached verdict is read again under the new rules.
 _PROMPT_VERSION = 2
 
+# The summaries of a call that gave no answer. Named, because answered() has to tell such a verdict from an
+# answer: those rows are read again at the next Prepare.
+_CALL_FAILED = "Verifier call failed: "
+_BAD_ANSWER = "Verifier answer was not readable."
+
 # The checks a "no" on which rules him out. Sponsorship is not one of them: a posting that will not sponsor
 # is yellow, and he can still intern on CPT.
 HARD_CHECKS = ("term", "degree", "graduation", "class_standing", "location", "citizenship", "clearance")
@@ -375,11 +386,11 @@ class LLMVerifier(Verifier):
         try:
             resp = self._transport(payload)
         except urllib.error.HTTPError as e:                  # before URLError: HTTPError is a subclass
-            v = _unknown("Verifier call failed: %s." % api_error(e), self.name)
+            v = _unknown(_CALL_FAILED + "%s." % api_error(e), self.name)
             v["transient"] = True       # do not cache
             return v
         except (urllib.error.URLError, OSError, ValueError) as e:
-            v = _unknown("Verifier call failed: %s." % type(e).__name__, self.name)
+            v = _unknown(_CALL_FAILED + "%s." % type(e).__name__, self.name)
             v["transient"] = True       # do not cache
             return v
         return self.parse(resp)
@@ -393,7 +404,7 @@ class LLMVerifier(Verifier):
         except (AttributeError, ValueError, TypeError):
             data = None
         if not isinstance(data, dict) or not isinstance(data.get("checks"), dict):
-            v = _unknown("Verifier answer was not readable.", self.name)
+            v = _unknown(_BAD_ANSWER, self.name)
             v["transient"] = True
             return v
         checks = {}
@@ -475,3 +486,150 @@ def verify(entry, verifier, cache_get, cache_put, fetch=None):
         cache_put(h, verifier.name, v, entry.get("url"))
     v.update(page_hash=h, cached=False, readable=True, error=None)
     return v
+
+
+def answered(verdict):
+    """True when a stored verdict is the verifier's answer about the posting: the page was read and the answer
+    came back whole. False for no verdict, an unreadable page, a call that failed or came back garbled, and the
+    stand-in a row gets when there is no key. Prepare has the verifier read every open row this says False for
+    (batch.check_postings), so an answer is never paid for twice and a failure is tried again."""
+    v = verdict or {}
+    if not v.get("readable") or not v.get("page_hash") or v.get("verifier") == NullVerifier.name:
+        return False
+    summary = str(v.get("summary") or "")
+    return not (summary.startswith(_CALL_FAILED) or summary == _BAD_ANSWER)
+
+
+
+# --------------------------------------------------------------------------
+# a failed gate stands only as far as its own quote bears it out
+
+# The model reads what a posting says far better than what it means for him. In one batch (2026-11-07) it
+# failed the graduation gate on "November 2027 or later", "between December 2027 and June 2028" and "Fall 2027
+# or Spring 2028" for a December 2027 graduate, and failed the term gate on postings that only leave the
+# season unsaid: 7 of the 9 red rows. The work-authorization stance already has to be borne out by its own
+# quote (_stance); these two gates get the same rule, read here without a model. A failed graduation gate
+# stands when the quoted window leaves his graduation month out. A failed term gate stands when the quote
+# names a start other than Summer 2027. Where the words cannot be read either way, the model's answer stands.
+
+TERM_YEAR = 2027                        # the summer he wants (the prompt says so in words)
+
+_MONTH = {m: i for i, m in enumerate(("january", "february", "march", "april", "may", "june", "july", "august",
+                                      "september", "october", "november", "december"), 1)}
+_MONTH.update({m[:3]: i for m, i in list(_MONTH.items())})
+_MONTH["sept"] = 9
+# A graduation season as the months it can mean: a fall graduation is a December one at most schools.
+_SEASON = {"spring": (1, 5), "summer": (6, 8), "fall": (9, 12), "autumn": (9, 12)}
+_DATE = re.compile(r"\b(?:(?P<mon>%s)\.?|(?P<season>spring|summer|fall|autumn))\s+(?:of\s+)?(?P<year>20\d\d)\b"
+                   % "|".join(sorted(_MONTH, key=len, reverse=True)), re.I)
+_LATER = re.compile(r"^\s*,?\s*(?:(?:or|and)\s+(?:later|after|beyond)|onwards?\b|or\s+thereafter)", re.I)
+_EARLIER = re.compile(r"^\s*,?\s*(?:or|and)\s+(?:earlier|before|sooner)", re.I)
+_RANGE_OPEN = re.compile(r"\b(?:between|from)\s*$", re.I)
+_RANGE_JOIN = re.compile(r"^\s*(?:and|to|through|thru|until|-|\u2013|\u2014)\s*$", re.I)
+# A start that is not Summer 2027, as the term quote might name it. May to September are summer here.
+_OTHER_TERM = re.compile(
+    r"\b(?:spring|fall|autumn|winter|co-?op|multi-?season|year[- ]round|immediate(?:ly)?|asap|as\s+soon\s+as\s+"
+    r"possible|part[- ]time|(?:[4-9]|1[0-2]|four|five|six|seven|eight|nine|ten|eleven|twelve)[- ]months?|"
+    r"january|february|march|april|october|november|december|jan|feb|mar|apr|oct|nov|dec)\b", re.I)
+
+# The model saying the posting does not state a start: "no Summer 2027 start stated", "does not state ...".
+_UNSAID = re.compile(r"\b(?:not|no|n't)\b[^.;]{0,60}?\b(?:state[sd]?|mention(?:s|ed)?|specif(?:y|ies|ied)|says?|said|"
+                     r"given|listed)\b|\bunstated\b|\bunspecified\b", re.I)
+_SUMMER = re.compile(r"\b(?:summer|may|june|july|august|aug|sept?|september)\b", re.I)
+
+
+def _months(m):
+    """A _DATE match -> (first, last) month it can mean, counted as year * 12 + month."""
+    y = int(m.group("year"))
+    if m.group("mon"):
+        k = _MONTH[m.group("mon").lower().rstrip(".")]
+        return y * 12 + k, y * 12 + k
+    a, b = _SEASON[m.group("season").lower()]
+    return y * 12 + a, y * 12 + b
+
+
+def _window(text):
+    """The graduation window a quote states, from its first "graduat..." on -> [(lo, hi)], any one of which
+    will do, in months (None = open at that end). [] when no date follows the word."""
+    at = re.search(r"graduat", text, re.I)
+    if not at:
+        return []
+    t = text[at.start():]
+    ms = list(_DATE.finditer(t))
+    spans, k = [], 0
+    while k < len(ms):
+        m = ms[k]
+        lo, hi = _months(m)
+        before = t[ms[k - 1].end() if k else 0:m.start()]
+        if k + 1 < len(ms):
+            join = t[m.end():ms[k + 1].start()]
+            if _RANGE_JOIN.match(join) and (_RANGE_OPEN.search(before) or join.strip() in ("-", "\u2013", "\u2014")):
+                spans.append((lo, _months(ms[k + 1])[1]))
+                k += 2
+                continue
+        after = t[m.end():m.end() + 25]
+        if _LATER.match(after):
+            spans.append((lo, None))
+        elif _EARLIER.match(after):
+            spans.append((None, hi))
+        # The longer phrase first: "no later than" holds "later than", "on or before" holds "before".
+        elif re.search(r"(?:no\s+later\s+than|\bby|on\s+or\s+before)\s*$", before, re.I):
+            spans.append((None, hi))
+        elif re.search(r"(?:\bbefore|\bprior\s+to)\s*$", before, re.I):
+            spans.append((None, lo - 1))
+        elif re.search(r"(?:no\s+earlier\s+than|on\s+or\s+after)\s*$", before, re.I):
+            spans.append((lo, None))
+        elif re.search(r"\bafter\s*$|\blater\s+than\s*$", before, re.I):
+            spans.append((hi + 1, None))
+        else:
+            spans.append((lo, hi))
+        k += 1
+    return spans
+
+
+def his_graduation(text=None):
+    """His graduation month (year * 12 + month) from TODAY_CANDIDATE, or None when it gives none."""
+    t = text if text is not None else candidate()
+    at = re.search(r"graduat", t, re.I)
+    m = _DATE.search(t, at.start() if at else 0)
+    return _months(m)[1] if m else None
+
+
+def _month_words(n):
+    y, k = divmod(n - 1, 12)
+    return "%s %d" % (("January", "February", "March", "April", "May", "June", "July", "August", "September",
+                       "October", "November", "December")[k], y)
+
+
+def gate_overruled(name, evidence, graduation=None):
+    """Why a failed hard gate does not stand on its own quote -> a short reason, or None when it stands.
+
+    graduation  the quoted window includes his graduation month (graduation, default his_graduation()):
+                "November 2027 or later", "between December 2027 and June 2028", "Fall 2027 or Spring 2028"
+    term        the quote names Summer 2027, or no start at all: a posting that only leaves the season unsaid
+                has not ruled him out, and the prompt asks for null then, not false. A quote that names
+                another season, a co-op, a start month outside May to September or another year stands.
+    Any other gate, an empty quote, or words that cannot be read either way: None, so the model's answer
+    stands. Pure but for reading TODAY_CANDIDATE, and run on every read, so it reaches rows checked before it.
+    """
+    text = " ".join(str(evidence or "").split())
+    if not text:
+        return None
+    if name == "graduation":
+        g = graduation if graduation is not None else his_graduation()
+        spans = _window(text) if g is not None else []
+        if any((lo is None or lo <= g) and (hi is None or g <= hi) for lo, hi in spans):
+            return "the quoted window includes your %s graduation" % _month_words(g)
+        return None
+    if name == "term":
+        rest = re.sub(r"[^.;]*graduat[^.;]*[.;]?", " ", text, flags=re.I)      # its graduation words are not a term
+        if _OTHER_TERM.search(rest):
+            return None
+        if any(int(y) != TERM_YEAR for y in re.findall(r"\b(20\d\d)\b", rest)):
+            return None
+        if _UNSAID.search(text):
+            return "the posting leaves its start unsaid, which is not a no"
+        if _SUMMER.search(rest) and str(TERM_YEAR) in rest:
+            return "the quote names a Summer %d start" % TERM_YEAR
+        return "the quote names no start other than Summer %d" % TERM_YEAR
+    return None

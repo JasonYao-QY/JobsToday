@@ -8,6 +8,10 @@ SCRIPT = dedent("""
     import email.utils, imaplib, json, os, re, threading, time, datetime as dt
     F = json.load(open(os.path.join("tests", "fixtures", "mail_samples.json"), encoding="utf-8"))
 
+    # The fixtures are dated around 2026-09-30; they are moved forward together so the newest is yesterday,
+    # which keeps them inside the windows the scan and the window read (30 days) whenever the test runs.
+    SHIFT = dt.date.today() - dt.timedelta(days=1) - max(dt.date.fromisoformat(f["date"]) for f in F)
+
     class FakeIMAP:
         def __init__(self, host, port, ssl_context=None, timeout=None):
             assert timeout
@@ -23,7 +27,7 @@ SCRIPT = dedent("""
             out = []
             for u in [int(x) for x in a[0].split(b",")]:
                 f = F[u - 1]
-                when = email.utils.format_datetime(dt.datetime.fromisoformat(f["date"] + "T12:00:00+00:00"))
+                when = email.utils.format_datetime(dt.datetime.fromisoformat(f["date"] + "T12:00:00+00:00") + SHIFT)
                 hdr = "From: %s <%s>\\r\\nSubject: %s\\r\\nDate: %s\\r\\nMessage-ID: <m%d@fixture>\\r\\n%s" % (
                     f["from_name"], f["from_addr"], f["subject"], when, u, "List-Unsubscribe: <mailto:u@x>\\r\\n" if f["unsub"] else "")
                 body = ("Content-Type: text/plain; charset=utf-8\\r\\n\\r\\n" + f["body"]) if "BODY.PEEK[]" in a[1] else ""
@@ -62,6 +66,6 @@ class WindowScan(SliceTest):
         self.assertGreater(r["progress"], 1)
         self.assertFalse(r["scanning"])
         t = r["totals"]
-        self.assertEqual((t["rejected"], t["offers"]), (8, 1))       # 8 rejection fixtures, 1 offer (Paylinq)
+        self.assertEqual((t["rejected"], t["offers"]), (9, 1))       # 9 rejection fixtures, 1 offer (Paylinq)
         self.assertGreaterEqual(t["applications"], 20)
         self.assertGreater(r["inbox"], 10)

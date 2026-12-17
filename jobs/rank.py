@@ -28,6 +28,25 @@ what separate them now.
 Work type still does not strictly dominate: a top-tier firm's analytics
 role in a preferred city (-1+6+3) outranks an unknown firm's SWE role
 elsewhere (+5).
+
+AI in a title is not model building by itself (his call, 2026-11-17). Once
+the big-firm roles ran out, batches filled with titles like "AI Business
+Strategy & Operations Intern" and "AI Education Intern", which the word
+"AI" alone had put level with machine-learning engineering (+6). A title
+that names business or analytics work and no engineering or science role
+now counts as an analytics role (-1).
+
+Big firms first (his call, 2026-11-11: "make sure that I still fall largely
+on big firms"). The score alone did not do that: new postings are mostly
+firms on no tier list, and an unknown firm's ML role in the Bay Area
+(6+3+1) outscores a large firm's SWE role elsewhere (5+2), so batch after
+batch filled with unknown firms while big-firm roles waited. prioritize()
+now puts every big-firm role (a firm on a tier list, a role that is not
+analytics, evaluation or validation work, scoring 6 or more) ahead of the
+rest, each group in score order, so a smaller firm only fills a batch once
+the big-firm roles have run out. The scores do not
+change; a row that a lower-scoring big-firm role now precedes gets a
+zero-point part saying why.
 """
 
 import re
@@ -39,6 +58,8 @@ __all__ = [
     "resume_for",
     "score",
     "rank",
+    "big_firm_role",
+    "prioritize",
 ]
 
 _T = lambda p: re.compile(p, re.I)
@@ -56,6 +77,22 @@ DEFAULT_PREFS = {
         (-4, "evaluation, QA or test framing",
          r"\bevaluation\b|\beval\b|\bqa\b|\bquality assurance\b|\btest(ing)?\b"
          r"|\blabel(l)?ing\b|\bannotation\b|\bbenchmark"),
+        # AI wording on a business role (his call, 2026-11-17): "AI Business Strategy & Operations Intern",
+        # "AI Education Intern" and "Data Analyst Intern - AI & Machine Learning Focus" are business or
+        # analytics work, so they rank with the analytics roles below and not as model building. Not when
+        # the title also names an engineering or science role ("AI Engineer Intern - Mission Innovation
+        # Lab"). Operations research and ML operations are not business work.
+        (-1, "analytics or business role that mentions AI",
+         r"^(?!.*\b(?:engineer\w*|developer\w*|programmer\w*|scientist\w*|researcher\w*"
+         r"|research\s+(?:engineer\w*|scientist\w*|intern\w*)|member of technical staff|quant\w*)\b)"
+         r"(?=.*\b(?:machine learning|ml|deep learning|ai|artificial intelligence|llms?|generative|genai"
+         r"|agentic|computer vision|nlp)\b)"
+         r".*\b(?:analysts?|analytics|strateg\w*|(?<!ml )operations(?! research)|operators?|enablement"
+         r"|transformation|education\w*|educators?|sales|marketing|product\s+manag\w*|project\s+manag\w*"
+         r"|talent\s+(?:development|acquisition|management)|people\s+(?:development|operations|analytics)"
+         r"|human\s+resources|audit\w*|consult\w*|business|innovation|design|designers?|economics"
+         r"|tokenomics|policy|legal|communications|governance|compliance|finance|accounting|customers?"
+         r"|partnerships?|digital\s+learning)\b"),
         (6, "model-building work",
          r"\bmachine learning\b|\bml\b|\bdeep learning\b|\bai\b|\bartificial intelligence\b"
          r"|\bapplied scientist\b|\bresearch engineer\b|\bperception\b|\bcomputer vision\b"
@@ -118,9 +155,9 @@ DEFAULT_PREFS = {
         (2, "large firm", [
             "Oracle", "IBM", "Intel", "Cisco", "Dell Technologies", "HP", "HP IQ",
             "Hewlett Packard (HP)", "Visa", "Mastercard", "PayPal", "Walmart", "Target", "Samsung",
-            "Samsung Research America", "Sony", "Sony Interactive Entertainment", "Siemens",
+            "Samsung Research America", "Samsung Semiconductor", "Sony", "Sony Interactive Entertainment", "Siemens",
             "Bosch", "Robert Bosch", "GE Vernova", "General Motors", "Ford", "Boeing", "Honeywell",
-            "Motorola", "Nokia", "Marvell", "Micron", "Micron Technology", "Broadcom",
+            "Motorola", "Motorola Solutions", "Nokia", "Marvell", "Micron", "Micron Technology", "Broadcom",
             "Texas Instruments", "Applied Materials", "Cadence", "Cadence Design Systems",
             "Synopsys", "Autodesk", "Palo Alto Networks", "CrowdStrike", "eBay", "Expedia",
             "Wayfair", "State Farm", "Allstate", "Allstate Insurance Company", "Progressive",
@@ -177,10 +214,18 @@ DEFAULT_PREFS = {
         "swe": {"bay_area": 3, "seattle": 3, "nyc": 1, "boston": 1, "chicago": 1},
         "finance": {"nyc": 3, "chicago": 3, "boston": 3, "bay_area": 1, "seattle": 1},
     },
+    # Big firms first (2026-11-11). A big-firm role is one at a firm on a tier list worth at least
+    # min_firm_points (2: every tier), whose work type is worth at least min_work_points (0: anything
+    # but analytics, evaluation and validation work, so "Research Intern" at a top-tier firm counts even
+    # though the title names no work type) and whose whole score is at least min_score (6: a weak fit at
+    # a big firm, such as an industrial-engineering role in a city he did not pick, does not jump the
+    # queue). Those come first, best first; the rest follow, best first. None ranks on score alone.
+    "big_first": {"min_firm_points": 2, "min_work_points": 0, "min_score": 6},
     "robotics_points": -1,
     "masters_points": 1,
     "bachelors_tag_points": -1,
-    "flag_points": {"texas": -1, "coop": -1, "multi_term": -1, "location_unknown": -1},
+    # term_unstated: SimplifyJobs gave no season and Summer 2027 is assumed (filters.py, 2026-11-17).
+    "flag_points": {"texas": -1, "coop": -1, "multi_term": -1, "location_unknown": -1, "term_unstated": -1},
     "fresh_days": 3,
     "fresh_points": 0.5,
 }
@@ -325,7 +370,8 @@ def _part(points, text, label):
 
 
 _FLAG_LABEL = {"texas": "Texas: check citizenship", "coop": "co-op: check dates",
-               "multi_term": "check the term", "location_unknown": "check the location"}
+               "multi_term": "check the term", "location_unknown": "check the location",
+               "term_unstated": "check the season"}
 
 
 def _pick_city(locations, track, prefs):
@@ -398,6 +444,8 @@ def score(verdict, prefs=None, company_key=None, now=None):
         "title": title,
         "score": round(sum(p["points"] for p in parts), 2),
         "parts": parts,
+        "work_points": parts[0]["points"],          # the work type is always the first part
+        "firm_points": tier[0] if tier else 0,
         "track": track,
         "city": loc.get("raw") if loc else None,
         "location": loc,
@@ -417,3 +465,43 @@ def rank(verdicts, prefs=None, company_key=None, now=None):
     entries.sort(key=lambda e: (-e["score"], -e["posted"], e["company"].casefold(),
                                 e["title"].casefold()))
     return entries
+
+
+def big_firm_role(entry, prefs=None):
+    """True when a scored entry is a big-firm role under prefs["big_first"]: its firm is on a tier list worth
+    at least min_firm_points, its work type is worth at least min_work_points and its score is at least
+    min_score. Always False when the rule is off."""
+    prefs = prefs or DEFAULT_PREFS
+    rule = prefs.get("big_first")
+    if not rule:
+        return False
+    return (entry.get("firm_points", 0) >= rule["min_firm_points"]
+            and entry.get("work_points", 0) >= rule["min_work_points"]
+            and entry.get("score", 0) >= rule.get("min_score", float("-inf")))
+
+
+def prioritize(entries, prefs=None):
+    """Ranked entries -> the order a batch takes them in: the big-firm roles first, then the rest, each group
+    in the order it came in (best first, from rank()). With prefs["big_first"] off, the order is unchanged.
+
+    The scores are not touched. A row that now sits below a big-firm role scoring less than it does gets a
+    zero-point part saying why, so the score is still the sum of its parts and the order is still
+    explained. The entries are copied, not changed."""
+    prefs = prefs or DEFAULT_PREFS
+    entries = list(entries)
+    if not prefs.get("big_first"):
+        return entries
+    big = [e for e in entries if big_firm_role(e, prefs)]
+    rest = [e for e in entries if not big_firm_role(e, prefs)]
+    if not big:
+        return rest
+    lowest = min(e["score"] for e in big)
+    moved = []
+    for e in rest:
+        if e["score"] > lowest:
+            why = ("its firm is on no tier list" if not e.get("firm_points")
+                   else "its kind of work or its score keeps it out of them")
+            e = dict(e, parts=e["parts"] + [_part(0, "Placed after the big-firm roles: %s." % why,
+                                                  "after big firms")])
+        moved.append(e)
+    return big + moved

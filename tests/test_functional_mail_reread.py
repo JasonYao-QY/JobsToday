@@ -78,6 +78,26 @@ class ReadAgainUnderNewRules(unittest.TestCase):
         mail.scan_all(self.cfg)
         self.assertEqual(len(self.M.body_fetches), fetched)                         # nothing is read again
 
+    def test_an_application_filed_under_a_recruiters_name_goes_to_the_employer(self):
+        """Older rules took the display name "Lee, Jordan" for the employer. The new reading names Initech, and
+        the interview joins Initech's application; the application named after the recruiter goes."""
+        from tests.test_functional_mail_workauth import message
+        self.box.append(message(5, '"Lee, Jordan" <jordan.lee@initech.example>', "Initech Interview Confirmation",
+                                "Wed, 07 Oct 2026 12:00:00 +0000",
+                                "Hi Ada,\nYour interview with Initech is scheduled for Friday at 2 PM ET.\n", recent=True))
+        self.M = FakeIMAP(self.box)
+        self.key = {m["uid"]: m["key"] for m in self.box}
+        self.seed()
+        tr = tracker.load(self.home)
+        tracker.ingest(tr, {"key": self.key[b"5"], "kind": "interview", "date": "2026-10-07", "company": "Lee Jordan",
+                            "role": "", "subject": "Initech Interview Confirmation", "link": "", "account": ME,
+                            "platform": "", "source": "mail"})
+        tracker.save(self.home, tr)
+        mail.scan_all(self.cfg)
+        apps = {tracker.app_company(a): a for a in tracker.load(self.home)["apps"]}
+        self.assertNotIn("Lee Jordan", apps)
+        self.assertEqual([e["kind"] for e in apps["Initech"]["events"]], ["applied", "interview"])
+
     def test_a_first_scan_needs_no_second_reading(self):
         mail.scan_all(self.cfg)
         tr = tracker.load(self.home)

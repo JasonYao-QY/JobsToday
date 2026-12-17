@@ -7,10 +7,30 @@ Synchronous: prepare() fetches, so the caller (the Api, step 7) runs it in a Bac
 
 Rules this module exists to keep:
 
-  An open batch carries over. He works down the list in order and reports "applied through 13". Rows 14-20
-  are unfinished, not rejected, but they are already "shown", so a naive next batch would drop them. The
-  next batch therefore starts with the open batch's unreported rows, in their original order, neither
-  re-ranked nor re-filtered. A row is retired only when he says so (skip / close_batch).
+  What happens to an open batch's unreported rows is his call, made at Prepare. He works down the list in
+  order and reports "applied through 13". Rows 14-20 are unfinished, not rejected, but they are already
+  "shown", so a naive next batch would drop them. Prepare takes one of LEFTOVER:
+
+    carry    the next batch starts with them, in their original order, neither re-ranked nor re-filtered
+    release  they go back to the pool and compete with everything else, re-filtered and re-ranked, so a
+             row comes back only if it still ranks. A row he kept against a red chip stays kept
+    discard  they are skipped, which retires them for good
+
+  Rows the app already knows he cannot apply to follow the same rules whatever he picks. A red row (not
+  kept) does not count and stays in its place until he skips it or the next Prepare, which returns it to the
+  pool whatever he picks for the rest, a discard included (his call, 2026-11-23; from 2026-11-06 it was
+  carried along at the bottom of every batch until he skipped it). Back in the pool it is a candidate like
+  any other: if it still ranks it comes back, its posting is read again, and it shows red again unless the
+  posting changed. One at a full cap and one closed for CLOSED_RETIRE_DAYS are retired with the reason kept,
+  and one closed more recently stays with the batch in case it reopens, red or not. A discard takes all of
+  those. Otherwise a row is retired only when he says so (skip, close_batch, discard).
+
+  A row he applied to outside the tab closes itself (2026-11-13). When the tracker holds an application at
+  the row's company for the same role (by mail or the Applications tab), the row is reported for him, on
+  the day the application was made, so it counts once and is never carried over again. This runs at every
+  Prepare, before anything is carried, and after every mail scan. It covers red rows too: applying to one
+  is his answer to the chip. A confirmation that did not name the role cannot be told apart from other
+  roles there, so it closes nothing; he reports that row himself.
 
   The watermark never moves. It is the one-time backlog cutoff, set on first run.
 
@@ -23,9 +43,9 @@ Rules this module exists to keep:
 
   Every row carries a pay figure. It is our estimate until the posting has been read and the posting's
   own figure after, unless that figure does not hold up (pay.py says what that means). read_postings()
-  does the reading: it fetches each open row's page once, with no key and no model, which makes it the
-  one network step here that is not lazy. When he has a row verified, the verifier's reading of the pay
-  replaces a figure found by pattern, because it read the whole posting.
+  does the reading: it fetches each open row's page once, with no key and no model. When a row is
+  verified, the verifier's reading of the pay replaces a figure found by pattern, because it read the
+  whole posting.
 
   A page is read once, for everything. The same fetch that gives the pay gives the sentence, if there is
   one, that closes the role to someone who needs a visa (workauth.py), and for a Workday or Oracle application
@@ -42,17 +62,22 @@ Rules this module exists to keep:
   Never pad. Supply is thinner than his 20-a-day target, so a short batch is the normal case; prepare()
   returns the number asked for and the number found and leaves the wording to the tab.
 
-  Verification is lazy. A batch is built with every verdict unknown; one row is verified when he opens it.
+  Every row's eligibility is known before he starts on the list (his call, 2026-11-06; until then a row was
+  verified when he opened it). After read_postings, Prepare has the verifier read each open row that has no
+  answer yet (check_postings), from the pages read_postings just fetched, so every row shows where it stands
+  without a click. Opening a row verifies nothing; Verify on a row reads it again (verify_row).
 
   The LLM key (TODAY_LLM_KEY in .env) is read here, handed to verify.LLMVerifier, and never stored, logged
   or returned. With no key the batch still works and says it is unverified.
 
-Public: connect, bootstrap, status, unreported_count, prepare, set_sweep, read_postings (read_pay is
-its older name), read_applied, open_batch, report_through, skip, close_batch, keep_row, verify_row,
-skills_row, row_stance, app_stances, bans, yellow_marks, work_auth_blocks, closed_by_rejection, why_dropped
+Public: LEFTOVER, connect, bootstrap, status, unreported_count, prepare, set_sweep, read_postings (read_pay is
+its older name), check_postings, read_applied, open_batch, report_through, skip, close_batch, keep_row,
+verify_row, skills_row, row_stance, app_stances, bans, yellow_marks, work_auth_blocks, closed_by_rejection,
+why_dropped
 """
 
 import concurrent.futures
+import contextlib
 import datetime
 import functools
 import os
@@ -71,6 +96,7 @@ from store import APP_DIR
 from jobs import caps, closed, docxout, filters, letter, listings, pay, rank, skills, state, verify
 
 __all__ = [
+    "LEFTOVER",
     "DATA_DIR",
     "connect",
     "bootstrap",
@@ -80,9 +106,11 @@ __all__ = [
     "set_sweep",
     "read_postings",
     "read_pay",
+    "check_postings",
     "read_applied",
     "open_batch",
     "report_through",
+    "reconcile_applied",
     "skip",
     "close_batch",
     "keep_row",
@@ -139,8 +167,15 @@ WATCH_PATHS = (DB_PATH, DB_PATH + "-wal")
 # the reason kept for the search box). Before that it stays at the bottom, dimmed, in case it reopens.
 CLOSED_RETIRE_DAYS = 14
 
+# What Prepare does with the open batch's unreported rows. He picks each time; see the module docstring.
+LEFTOVER = ("carry", "release", "discard")
+
 PAY_FETCH_TIMEOUT = 15
 PAY_WORKERS = 6
+
+# How many rows the verifier reads at once at Prepare (check_postings). Each is one model call that waits on
+# the network, so a few at a time keeps a batch of twenty to well under a minute without crowding the API.
+CHECK_WORKERS = 4
 
 # tracker.role_sim is a 0..1 similarity, not a yes/no. This is the threshold tracker.match itself uses to
 # call two "applied" events the same role, so a listing is excluded exactly when a confirmation email for
@@ -158,8 +193,22 @@ def _company_key(name):
     return tracker.company_key(name) or " ".join((name or "").casefold().split())
 
 
+# Role words an application record abbreviates where a posting spells them out: "ML Engineering Internship
+# (11207)" is the "Machine Learning Engineering Internship: Summer 2027" Speedyapply lists, and without this it
+# was offered to him again (2026-11-06). Spelled out for the Jobs tab's matching only; the mail scan's
+# (tracker.role_sim) is unchanged.
+_SPELLED = ((re.compile(r"\bml\b", re.I), "machine learning"),
+            (re.compile(r"\bai\b", re.I), "artificial intelligence"))
+
+
+def _spelled(s):
+    for pattern, words in _SPELLED:
+        s = pattern.sub(words, s or "")
+    return s
+
+
 def _same_role(a, b):
-    return tracker.role_sim(a, b) >= SAME_ROLE
+    return tracker.role_sim(_spelled(a), _spelled(b)) >= SAME_ROLE
 
 
 def _applications():
@@ -179,6 +228,15 @@ def _applications():
         if status != "active":
             notes.append(status)
         out.append({"company": company, "role": role, "status": "; ".join(notes) or None})
+        # One record can hold mail about two postings (an employer's confirmations for two roles, filed together
+        # while neither had a role read): every role its mail names counts as applied to.
+        if role is not None:
+            named = [role]
+            for e in a.get("events") or []:
+                r = (e.get("role") or "").strip()
+                if len(tracker.role_tokens(r)) >= 2 and not any(_same_role(r, x) for x in named):
+                    named.append(r)
+                    out.append({"company": company, "role": r, "status": "; ".join(notes) or None})
     return out
 
 
@@ -276,9 +334,10 @@ def _seed_age(conn, now):
 # colored chip with the quoted evidence. green sponsors, yellow will not sponsor (CPT still possible), red
 # not eligible, gray unclear. workauth.py reads the words; this section gathers what has been read about a
 # row or an application from everywhere it is known, and lets the most severe finding decide. Only red
-# keeps anything out: a red row is taken out of the batch at the next Prepare (and can be kept by hand),
-# and only a red rejection puts a company on the do-not-apply list. A rejection over sponsorship alone
-# marks the company yellow instead.
+# keeps anything out: a red row does not count and a report passes over it, though it stays in the list
+# until he skips it or the next Prepare returns it to the pool (2026-11-23), and he can count it anyway; and
+# only a red rejection puts a company on the do-not-apply list. A rejection over sponsorship alone marks the
+# company yellow instead.
 
 # The verifier's hard gates and the words the window uses for them.
 _GATES = (("term", "term or season"), ("degree", "degree level"), ("graduation", "graduation window"),
@@ -313,7 +372,8 @@ def _verdict_findings(detail):
     out = []
     for name, words in _GATES:
         c = checks.get(name) or {}
-        if c.get("ok") is False:
+        # A failed graduation or term gate stands only as far as its own quote bears it out (2026-11-07).
+        if c.get("ok") is False and not verify.gate_overruled(name, c.get("evidence") or ""):
             out.append(_finding("red", "gate", c.get("evidence") or "", "verifier", "not eligible: " + words))
     st = v.get("stance")
     if isinstance(st, dict):
@@ -626,7 +686,10 @@ def _load_listings(fetch, opener):
                 feed["fetched"] = True
                 feed["changed"] = feed["changed"] or r["changed"]
             except (urllib.error.URLError, OSError, ValueError) as e:
-                feed["error"] = "%s: %s" % (type(e).__name__, e)
+                # Two feeds since 2026-11-06, so the message says which one, and one failing does not hide
+                # the other's failure.
+                why = "%s: %s: %s" % (name, type(e).__name__, e)
+                feed["error"] = "%s; %s" % (feed["error"], why) if feed["error"] else why
     return listings.load(CACHE_DIR, company_key=_company_key), feed
 
 
@@ -640,15 +703,21 @@ def _pay(company, track, city=None, posting=None, read_from=None, strict=True):
                         read_from=read_from, strict=strict, prefer=hints)
 
 
-def _row(entry, backlog=False):
+def _row(entry, backlog=False, back=None):
     """A rank entry -> the row state.create_batch stores. `company` is the listing's full upstream string;
     report_applied gets exactly this, never a shortened display name. `backlog` marks a row the sweep let
-    in from before the cutoff, so the tab can say why an old posting is in a batch of new ones."""
+    in from before the cutoff, so the tab can say why an old posting is in a batch of new ones. `back` is
+    what a release passes on (_released): the batch the listing went back from, and whether he had kept
+    it against a red chip, which still holds."""
     detail = {"score": entry["score"], "parts": entry["parts"], "flags": entry["flags"],
               "resume_why": entry["resume_why"], "track": entry["track"], "posted": entry["posted"],
               "pay": _pay(entry["company"], entry["track"], entry["city"])}
     if backlog:
         detail["backlog"] = True
+    if back:
+        detail["returned_from"] = back["batch_id"]
+        if back["kept"]:
+            detail["kept"] = True
     return {
         "listing_key": entry["key"], "variant_id": entry["variant_id"] or "",
         "company": entry["company"], "title": entry["title"], "city": entry["city"],
@@ -736,12 +805,16 @@ def _view(conn, rows):
     """The rows as the tab shows them: the stored row, its overlaps (_with_overlaps), and things worked
     out on every read instead of stored. `skills_form` says whether the application form has a Skills box
     ("Workday", "Oracle") or not (None). A row with one whose posting has not been read yet gets the
-    skills his resumes give on their own, so there is a list to type from before any page is fetched."""
+    skills his resumes give on their own, so there is a list to type from before any page is fetched.
+    `checked` says whether the verifier has answered for the row (verify.answered): during a Prepare the tab
+    shows a row without an answer as still being read."""
     rows = _with_overlaps(conn, rows)
     marks, capped = _marks(conn), _capped_now(conn)
     profile = False                     # False: not loaded yet. None: there is no file.
     for r in rows:
         r["stance"] = row_stance(r, marks)
+        r["checked"] = verify.answered((r["detail"] or {}).get("verdict"))
+        r["detail"] = _with_overruled(r["detail"])
         cap = _cap_for(r["company"], capped) if r["status"] == "shown" else None
         r["capped"] = cap["text"] if cap else None
         r["skills_form"] = skills.form_of(r["url"])
@@ -752,6 +825,24 @@ def _view(conn, rows):
             if got is not None:
                 r["detail"] = dict(r["detail"] or {}, skills=got)
     return rows
+
+
+def _with_overruled(detail):
+    """A row's detail with each failed gate the quote does not bear out marked `overruled` (the reason), so the
+    tab can show why a "no" no longer counts. Worked out on every read, never stored."""
+    v = (detail or {}).get("verdict") or {}
+    checks = v.get("checks") or {}
+    notes = {}
+    for name, _words in _GATES:
+        c = checks.get(name) or {}
+        if c.get("ok") is False:
+            why = verify.gate_overruled(name, c.get("evidence") or "")
+            if why:
+                notes[name] = why
+    if not notes:
+        return detail
+    checks = {k: (dict(c, overruled=notes[k]) if k in notes else c) for k, c in checks.items()}
+    return dict(detail, verdict=dict(v, checks=checks))
 
 
 def _carry(row):
@@ -770,6 +861,49 @@ def _unreported(conn, batch):
     return [r for r in state.batch_rows(conn, batch["id"]) if r["status"] == "shown"]
 
 
+def _settle(conn, batch, leftover, now=None):
+    """Do what he chose for the open batch's unreported rows. prepare() calls this before anything is
+    ranked, so a released row is back in the pool when the candidates are drawn up. -> (released,
+    discarded, red), the rows each one took.
+
+    red      first, whatever he picks: every red row he has not dealt with (skipped, reported or counted
+             anyway) goes back to the pool (his call, 2026-11-23; from 2026-11-06 it rode along at the
+             bottom of every batch until he skipped it). There it is a candidate like any other: if it still
+             ranks it comes back, its posting is read again, and it shows red again unless the posting
+             changed. A red row at a full cap or closed goes by that instead (_red_open)
+    carry    nothing more happens here: prepare() carries what is left, as it always has
+    release  the rows he could still apply to, the ones "N open" counts, go back to the pool too. A capped
+             or closed row is not a candidate he lost, so prepare() carries it (recently closed) or retires
+             it (capped, long closed) as usual
+    discard  every other unreported row is skipped. Capped and long-closed ones are retired first, so the
+             search box can still say why they went
+    """
+    if batch is None:
+        return [], [], []
+    red = _red_open(conn, _unreported(conn, batch), now)
+    if red:
+        state.mark(conn, batch["id"], [r["position"] for r in red], "released")
+    if leftover == "discard":
+        rows = _unreported(conn, batch)
+        gone = _retire_blocked(conn, batch, rows, now)
+        state.mark(conn, batch["id"], [r["position"] for r in rows if r["position"] not in gone], "skipped")
+        return [], rows, red
+    rows = _waiting_rows(_view(conn, state.batch_rows(conn, batch["id"]))) if leftover == "release" else []
+    if rows:
+        state.mark(conn, batch["id"], [r["position"] for r in rows], "released")
+    return rows, [], red
+
+
+def _released(conn, keys):
+    """{listing_key: {"batch_id", "kept"}} for those of `keys` whose latest row was released: what the row
+    that shows the listing again inherits."""
+    last = {}
+    for h in state.shown_history(conn, keys):
+        last[h["listing_key"]] = h                  # history comes in batch order, so the latest wins
+    return {k: {"batch_id": h["batch_id"], "kept": bool((h["detail"] or {}).get("kept"))}
+            for k, h in last.items() if h["status"] == "released"}
+
+
 def _verifier_name():
     return "llm" if env.get(KEY_NAME) else "none"
 
@@ -779,7 +913,9 @@ def _waiting(conn, found_listings, exclusions, now=None):
 
     ordered  rank entries: every eligible new listing, and, while a backlog sweep is on, the eligible
              listings from before the cutoff that score at or above its floor. Ranked as one list, so a
-             swept posting takes its place by score and not at the end.
+             swept posting takes its place by score and not at the end; then rank.prioritize puts the
+             big-firm roles ahead of the rest (his call, 2026-11-11), each group still best first. A batch
+             takes the first n, so a smaller firm gets in only once the big-firm roles have run out.
     dropped  the new candidates the filters removed, each with its reason. Backlog listings the filters
              remove are not reported: there are thousands and nobody asked about them.
     swept    the keys in `ordered` that came from the backlog.
@@ -803,7 +939,7 @@ def _waiting(conn, found_listings, exclusions, now=None):
         old_ok, _ = filters.check_all(above, exclusions, **match)
         swept = {v["key"] for v in old_ok}
         ok = ok + old_ok
-    return rank.rank(ok, company_key=_company_key, now=now), dropped, swept
+    return rank.prioritize(rank.rank(ok, company_key=_company_key, now=now)), dropped, swept
 
 
 def set_sweep(conn, floor):
@@ -847,10 +983,23 @@ def _waiting_rows(rows):
             and not r.get("capped") and not _is_closed(r)]
 
 
-def _retire_blocked(conn, batch, rows, now=None):
-    """Mark skipped the rows of `rows` he can no longer apply to: red ones (not kept), ones at a company
-    whose cap filled up, and ones whose posting has been closed for CLOSED_RETIRE_DAYS, keeping why on
-    each for the search box. -> the positions retired."""
+def _red_open(conn, rows, now=None):
+    """The rows of `rows` still shown that are red (not kept), not at a full cap and not closed: the red rows
+    he has not dealt with, which Prepare returns to the pool (his call, 2026-11-23). A red one at a full cap
+    is retired and a closed one carried, as for any other row."""
+    marks, capped = _marks(conn), _capped_now(conn, now)
+    return [r for r in rows if r["status"] == "shown" and row_stance(r, marks)["blocked"]
+            and not _cap_for(r["company"], capped) and not _is_closed(r)]
+
+
+def _retire_blocked(conn, batch, rows, now=None, red=True):
+    """Mark skipped the rows of `rows` he can no longer apply to: ones at a company whose cap filled up,
+    ones whose posting has been closed for CLOSED_RETIRE_DAYS, and, when `red` is True, red ones (not kept),
+    keeping why on each for the search box. -> the positions retired.
+
+    `red` is True only for a discard, which skips every open row anyway. Either way _settle has already
+    returned the open red rows to the pool (his call, 2026-11-23), so a red row still here is capped or
+    closed: a discard retires it as red, an ordinary Prepare by its cap or by how long it has been closed."""
     if batch is None or not rows:
         return set()
     marks, capped, today = _marks(conn), _capped_now(conn, now), _today(now)
@@ -858,7 +1007,7 @@ def _retire_blocked(conn, batch, rows, now=None):
     for r in rows:
         st = row_stance(r, marks)
         cap = _cap_for(r["company"], capped)
-        if st["blocked"]:
+        if st["blocked"] and red:
             gone[r["position"]] = {"why": "not_eligible", "label": st["why"], "text": st["text"]}
         elif cap:
             gone[r["position"]] = {"why": "capped", "label": cap["text"], "text": ""}
@@ -874,7 +1023,9 @@ def _retire_blocked(conn, batch, rows, now=None):
 
 
 def keep_row(conn, position, keep=True):
-    """He disagrees with a red chip: keep the row in the batch anyway (or undo that). The chip stays red,
+    """He disagrees with a red chip: count the row as one he can apply to (or undo that), so it counts toward
+    the open rows and "applied through" covers it. Counted, it is an open row like any other at the next
+    Prepare; not counted, it goes back to the pool then unless he skips it first. The chip stays red,
     with the evidence, so the decision is his and visible. -> the row's stance."""
     b = _require_open(conn)
     row = next((r for r in state.batch_rows(conn, b["id"]) if r["position"] == int(position)), None)
@@ -885,15 +1036,23 @@ def keep_row(conn, position, keep=True):
     return row_stance(row, _marks(conn))
 
 
-def prepare(conn, n=20, fetch=True, now=None, opener=None):
-    """Assemble the next batch.
+def prepare(conn, n=20, fetch=True, now=None, opener=None, leftover="carry"):
+    """Assemble the next batch. `leftover` says what happens to the open batch's unreported rows: one of
+    LEFTOVER, as the module docstring describes. Anything else raises ValueError before anything is done.
 
     -> {"batch_id", "created", "rows", "carried", "added", "found", "requested", "short", "dropped",
         "feed", "seed_age", "seed_imported", "seed_file", "seed_problem", "verifier", "cutoff",
-        "sweep_floor", "swept", "sweep_left"}
+        "sweep_floor", "swept", "sweep_left", "leftover", "released", "back", "discarded", "red_released",
+        "red_back"}
 
     rows      every row of the current batch, with status, in position order
     carried   how many came over unreported from the previous batch (they are first, in their old order)
+    released  how many unreported rows went back to the pool. They are candidates like any other, so found
+              and added count them; back is how many of them this batch took again on their score
+    discarded how many unreported rows were skipped at his word
+    red_released  how many red rows he had not dealt with went back to the pool, whatever he picked
+    red_back      how many of them this batch took again on their score. Read again at this Prepare, they
+                  show red again unless the posting changed
     found     eligible postings found this time: the new ones, plus the backlog ones a sweep lets in;
               added is how many of them fit under n
     sweep_floor  the backlog sweep's floor, None when no sweep is on
@@ -905,6 +1064,8 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
     created   False when there was nothing new to add: the open batch (if any) is returned as it stands,
               so asking twice in a row does not mint a second identical batch
     """
+    if leftover not in LEFTOVER:
+        raise ValueError("the unreported rows can be %s, not %r" % (", ".join(LEFTOVER), leftover))
     now = int(now if now is not None else time.time())
     n = max(1, int(n))
     # Every prepare, not only the first: bootstrap sets the cutoff only when none is set, and re-reading
@@ -915,26 +1076,38 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
     found_listings, feed = _load_listings(fetch, opener)
     state.sync_seen(conn, found_listings, now=now)
 
+    # Rows he has applied to outside the tab are reported first, so none of them is carried, released or
+    # discarded (2026-11-13).
+    _reconcile(conn, state.open_batch(conn))
+
+    # His call on the open batch's unreported rows comes first, and every red row he has not dealt with goes
+    # back to the pool with them (2026-11-23). An open row counts as pending in the exclusions, so a released
+    # row has to be out of the open batch before those are drawn up.
+    released, discarded, red = _settle(conn, state.open_batch(conn), leftover, now)
     exclusions = _exclusions(conn, now)
     ordered, dropped, swept_keys = _waiting(conn, found_listings, exclusions, now=now)
 
     current = state.open_batch(conn)
     carried = _unreported(conn, current)
-    # A red row leaves here, and so does one at a full cap or closed for CLOSED_RETIRE_DAYS: each is marked
-    # skipped with the reason kept, so the search box can say why it went. A red one he kept by hand stays.
-    # The rest carry over as before, but only the open ones count toward n: a posting closed more recently
-    # is carried along at the bottom without taking a new posting's place, in case it reopens.
-    out_red = _retire_blocked(conn, current, carried, now)
-    carried = [r for r in carried if r["position"] not in out_red]
-    fresh = ordered[: max(0, n - len([r for r in carried if not _is_closed(r)]))]
+    # One at a full cap or closed for CLOSED_RETIRE_DAYS leaves here, marked skipped with the reason kept, so
+    # the search box can say why it went. The open red ones are back in the pool already (_settle, his call,
+    # 2026-11-23). The rest carry over as before, but only the ones he can apply to count toward n: a posting
+    # closed more recently, red or not, is carried along at the bottom without taking a new posting's place,
+    # in case it reopens.
+    gone = _retire_blocked(conn, current, carried, now, red=False)
+    carried = [r for r in carried if r["position"] not in gone]
+    marks = _marks(conn)
+    behind = {r["position"] for r in carried if _is_closed(r) or row_stance(r, marks)["blocked"]}
+    fresh = ordered[: max(0, n - len([r for r in carried if r["position"] not in behind]))]
 
     created = False
     if fresh:
-        # Closed carried rows go last, after the new postings, so the numbers he reports "applied through"
-        # run down the rows he can still apply to.
-        rows = ([_carry(r) for r in carried if not _is_closed(r)]
-                + [_row(e, backlog=e["key"] in swept_keys) for e in fresh]
-                + [_carry(r) for r in carried if _is_closed(r)])
+        # Red and closed carried rows go last, after the new postings, so the numbers he reports "applied
+        # through" run down the rows he can still apply to.
+        returning = _released(conn, [e["key"] for e in fresh])
+        rows = ([_carry(r) for r in carried if r["position"] not in behind]
+                + [_row(e, backlog=e["key"] in swept_keys, back=returning.get(e["key"])) for e in fresh]
+                + [_carry(r) for r in carried if r["position"] in behind])
         bid = state.create_batch(conn, rows, requested=n, now=now)
         if carried:
             # Only now does the old batch let go of them; done second so a crash in between duplicates
@@ -949,10 +1122,15 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
     floor = state.sweep_floor(conn)
     swept = sum(1 for e in fresh if e["key"] in swept_keys)
     sweep_left = len(swept_keys) - swept
-    state.save_summary(conn, {"at": now, "requested": n, "found": len(ordered), "added": len(fresh),
-                              "carried": len(carried) if created else 0, "created": created,
-                              "feed_error": feed["error"], "sweep_floor": floor, "swept": swept,
-                              "sweep_left": sweep_left})
+    gone = {r["listing_key"] for r in released}
+    red_gone = {r["listing_key"] for r in red}
+    choice = {"leftover": leftover, "released": len(released), "discarded": len(discarded),
+              "back": sum(1 for e in fresh if e["key"] in gone),
+              "red_released": len(red), "red_back": sum(1 for e in fresh if e["key"] in red_gone)}
+    state.save_summary(conn, dict(choice, at=now, requested=n, found=len(ordered), added=len(fresh),
+                                  carried=len(carried) if created else 0, created=created,
+                                  feed_error=feed["error"], sweep_floor=floor, swept=swept,
+                                  sweep_left=sweep_left))
     seed, imported, have_file, problem = _seed_status(conn, now)
     return {
         "batch_id": bid, "created": created, "rows": out_rows,
@@ -962,7 +1140,7 @@ def prepare(conn, n=20, fetch=True, now=None, opener=None):
                      "text": d["reasons"][0]["text"]} for d in dropped],
         "feed": feed, "seed_age": seed, "seed_imported": imported, "seed_file": have_file,
         "seed_problem": problem, "verifier": _verifier_name(), "cutoff": state.watermark(conn),
-        "sweep_floor": floor, "swept": swept, "sweep_left": sweep_left,
+        "sweep_floor": floor, "swept": swept, "sweep_left": sweep_left, **choice,
     }
 
 
@@ -1078,8 +1256,9 @@ def report_through(conn, position):
                      first. Such a row still counts if nothing had counted it yet: counted is not "new".
     daily            the counter as of the last row that counted, or None if none did
     remaining        positions still unreported. They stay 'shown'; nothing is skipped on his behalf.
-    passed_over      positions in range that were not reported because they are red (not kept) or closed:
-                     the tab shows those apart, so "through 13" counts the rows he could apply to.
+    passed_over      positions in range that were not reported because they are red (not kept), at a full
+                     cap or closed: "through 13" reports only the rows he could apply to. They stay in the
+                     list, a red one until he skips it or the next Prepare returns it to the pool.
     """
     b = _require_open(conn)
     rows = state.batch_rows(conn, b["id"])
@@ -1111,6 +1290,66 @@ def report_through(conn, position):
     left = [r["position"] for r in state.batch_rows(conn, b["id"]) if r["status"] == "shown"]
     return {"reported": len(done), "counted": counted, "already_tracked": already, "daily": daily,
             "remaining": left, "passed_over": passed}
+
+
+def _named_applications():
+    """[(app, company, roles)] for every tracker record whose mail or report names a role. A record with no
+    role is left out: it cannot say which posting it was for."""
+    out = []
+    for a in tracker.load(APP_DIR)["apps"]:
+        company = tracker.app_company(a)
+        if not company or company == "?":
+            continue
+        roles = []
+        own = tracker.app_role(a)
+        if own:
+            roles.append(own)
+        for e in a.get("events") or []:
+            r = (e.get("role") or "").strip()
+            if len(tracker.role_tokens(r)) >= 2 and r not in roles:
+                roles.append(r)
+        if roles:
+            out.append((a, company, roles))
+    return out
+
+
+def _reconcile(conn, b):
+    """Report the open rows of batch `b` that the tracker shows he already applied to. -> [positions].
+
+    Each one goes through report.report_applied with the record's own role and the day it was applied,
+    so it joins that record instead of making a second one, and the daily counter counts it once, on the
+    right day. Red, capped and closed rows are included: the application already happened."""
+    if b is None:
+        return []
+    rows = [r for r in state.batch_rows(conn, b["id"]) if r["status"] == "shown"]
+    if not rows:
+        return []
+    named = _named_applications()
+    done, app_ids = [], {}
+    try:
+        for r in rows:
+            for a, company, roles in named:
+                if not tracker.same_company(company, r["company"]):
+                    continue
+                if not any(_same_role(r["title"], x) for x in roles):
+                    continue
+                res = report.report_applied(company, tracker.app_role(a) or roles[0],
+                                            date=tracker.derive(a)["applied"], link=r["url"] or "")
+                done.append(r["position"])
+                app_ids[r["position"]] = res["app_id"]
+                break
+    finally:
+        if done:
+            state.mark(conn, b["id"], done, "applied", app_ids=app_ids)
+    return done
+
+
+def reconcile_applied():
+    """After a mail scan: close the open batch's rows he has already applied to. -> [positions]. Never
+    creates the jobs database."""
+    def work(conn):
+        return _reconcile(conn, state.open_batch(conn)) if conn is not None else []
+    return _with_db(work)
 
 
 def skip(conn, positions):
@@ -1208,7 +1447,7 @@ def _keep_closed(conn, batch_id, row, st):
     return st["state"] == "closed"
 
 
-def read_postings(conn, fetch=None, progress=None, check=None):
+def read_postings(conn, fetch=None, progress=None, check=None, pages=None):
     """Read each open row's posting once and keep what it says: the pay, the work-authorization line,
     and for a Workday or Oracle row the skills to enter.
 
@@ -1235,7 +1474,9 @@ def read_postings(conn, fetch=None, progress=None, check=None):
 
     `fetch(url)` -> a verify.page_text result, and `check(url, page)` -> a closed.check result; both
     injectable for tests. `progress(done, total)` is called as each page comes back. Pages are fetched a
-    few at a time on threads; the database is only touched from the caller's thread.
+    few at a time on threads; the database is only touched from the caller's thread. `pages`, a dict when
+    given, collects {url: page} for every page fetched here, so check_postings can hand the verifier the
+    same pages instead of fetching them a second time.
     """
     out = {"rows": 0, "posting": 0, "estimate": 0, "fetched": 0, "unreadable": 0, "closed": 0}
     b = state.open_batch(conn)
@@ -1298,6 +1539,8 @@ def read_postings(conn, fetch=None, progress=None, check=None):
                 out["closed"] += 1
             if wants_pay is None:
                 continue
+            if pages is not None:
+                pages[row["url"]] = page
             track = (row["detail"] or {}).get("track")
             readable = bool(page.get("readable"))
             out["fetched"] += 1
@@ -1383,11 +1626,121 @@ def read_applied(conn, fetch=None, progress=None):
 
 
 # ----------------------------------------------------------------------------
-# lazy verification
+# verification: every open row at Prepare, and one row again when he asks
 # ----------------------------------------------------------------------------
 
+def _to_check(row, marks):
+    """True when an open row still needs the verifier: it has a link and no answer yet (verify.answered),
+    and it is not red already. A row its own posting or a company-wide rule already rules out is red
+    whatever the verifier says, since the most severe finding decides, so it is not paid for."""
+    d = row["detail"] or {}
+    if row["status"] != "shown" or not row["url"] or verify.answered(d.get("verdict")):
+        return False
+    return row_stance(row, marks)["stance"] != "red"
+
+
+def check_postings(conn, fetch=None, transport=None, progress=None, pages=None):
+    """Have the verifier read every open row that has no answer yet, so each row shows where it stands
+    (sponsors, no sponsorship, not eligible) before he opens anything. Prepare runs this right after
+    read_postings (his call, 2026-11-06).
+
+    -> {"verifier", "rows", "checked", "failed", "stances", "error"}
+
+    rows      open rows that needed the verifier
+    checked   of those, how many now have its answer (from the cache or a call)
+    failed    how many do not: the page could not be read, or the call failed. They keep what the page said
+              by pattern, and the next Prepare reads them again.
+    stances   {stance: how many rows show it now}, over the open rows that are not closed
+    error     the first exception a row raised, or None; the other rows are read all the same
+
+    A row already answered is left alone (a carried row brings its answer along), and so is one that is red
+    already. Nothing here changes a row's status: a red row stays in the list until he skips it or the
+    next Prepare returns it to the pool. With no key nothing is fetched and nothing is paid for, and the rows
+    keep what read_postings found.
+
+    `pages` is the {url: page} read_postings fetched in this Prepare. A page it read is used as it is; one it
+    could not read, or did not fetch, is fetched again with the verifier's own, longer wait, which is the
+    second chance opening the row used to give a slow page. `fetch` and `transport` are injectable for
+    tests, and progress(done, total) is called as each row is done. The verifier reads a few rows at a time
+    on threads. Each thread keeps the verdict cache through a connection of its own (a SQLite connection
+    must not cross threads), and the rows are written only from the caller's thread.
+    """
+    out = {"verifier": _verifier_name(), "rows": 0, "checked": 0, "failed": 0, "stances": {}, "error": None}
+    b = state.open_batch(conn)
+    if b is None:
+        return out
+    key = env.get(KEY_NAME)
+    marks = _marks(conn)
+    todo = [r for r in _unreported(conn, b) if _to_check(r, marks)] if key else []
+    out["rows"] = len(todo)
+    if todo:
+        verifier = verify.LLMVerifier(key, transport=transport)
+        fetch = fetch or verify.page_text
+        have = {url: page for url, page in (pages or {}).items() if page and page.get("readable")}
+        profile = _profile()
+
+        def one(row):
+            fetched = []                    # a page this row needed that read_postings did not fetch
+
+            def page_of(url):
+                if url in have:
+                    return have[url]
+                try:
+                    page = fetch(url)
+                except Exception as e:      # noqa: BLE001 - one bad page must not cost the rest
+                    page = {"readable": False, "text": "", "error": "%s: %s" % (type(e).__name__, e)}
+                fetched.append(page)
+                return page
+
+            try:
+                with contextlib.closing(connect()) as c:
+                    v = verify.verify(
+                        {"url": row["url"], "company": row["company"], "title": row["title"], "city": row["city"]},
+                        verifier,
+                        lambda h, name: state.get_verdict(c, h, name),
+                        lambda h, name, verdict, url: state.put_verdict(c, h, name, verdict, url=url),
+                        fetch=page_of)
+            except Exception as e:          # noqa: BLE001 - one row's trouble must not cost the rest
+                return row, None, None, "%s: %s" % (type(e).__name__, e)
+            return row, v, (fetched[-1] if fetched else None), None
+
+        done = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(CHECK_WORKERS, len(todo))) as pool:
+            for fut in concurrent.futures.as_completed([pool.submit(one, r) for r in todo]):
+                row, v, page, error = fut.result()
+                done += 1
+                if v is None:
+                    out["failed"] += 1
+                    out["error"] = out["error"] or error
+                else:
+                    # Stored even when it is not an answer: the row's detail then says why (an unreadable
+                    # page, a failed call), and verify.answered() still sends it back to the next Prepare.
+                    state.set_row_detail(conn, b["id"], row["position"], "verdict", v)
+                    if page is not None:
+                        _keep_page(conn, b["id"], row, page, profile)
+                    if v.get("pay"):
+                        # The verifier read the whole posting, so its figure replaces one found by pattern.
+                        got = _pay(row["company"], (row["detail"] or {}).get("track"), row["city"], v["pay"],
+                                   "verifier", strict=False)
+                        if got["source"] == "posting":
+                            state.set_row_detail(conn, b["id"], row["position"], "pay", got)
+                    if verify.answered(v):
+                        out["checked"] += 1
+                    else:
+                        out["failed"] += 1
+                if progress:
+                    progress(done, len(todo))
+
+    for r in _unreported(conn, b):
+        if not _is_closed(r):
+            st = row_stance(r, marks)["stance"]
+            out["stances"][st] = out["stances"].get(st, 0) + 1
+    return out
+
+
 def verify_row(conn, position, fetch=None, transport=None, check=None):
-    """Verify one row of the open batch, when he opens it. The verdict is stored on the row and returned.
+    """Have the verifier read one row of the open batch again, when he presses Verify. Prepare reads every
+    row (check_postings), and opening a row reads nothing. The verdict is stored on the row and returned.
 
     No key: the row is marked unverified and nothing is fetched or paid for. Either way the row is asked
     again whether its posting is open (with the page the verifier read, when there is one). `fetch`,
@@ -1626,6 +1979,7 @@ def why_dropped(conn, company):
                  "text": "No live posting for %s in the feed." % q}]
 
     exclusions = _exclusions(conn)
+    marks = _marks(conn)
     history = {}
     for h in state.shown_history(conn, [x["key"] for x in mine]):
         history[h["listing_key"]] = h            # the latest showing wins
@@ -1638,7 +1992,7 @@ def why_dropped(conn, company):
     for x in mine:
         item = {"company": x["company"], "title": x["title"], "reasons": []}
         h = history.get(x["key"])
-        if h is not None:
+        if h is not None and h["status"] != "released":
             word = {"shown": "is in batch %d at position %d, not yet reported",
                     "applied": "was in batch %d at position %d; you applied",
                     "skipped": "was in batch %d at position %d; you skipped it",
@@ -1648,6 +2002,13 @@ def why_dropped(conn, company):
             if h["status"] == "shown" and shut.get("state") == "closed":
                 text += " The posting looks closed (checked %s: %s), so it does not count." % (
                     shut.get("checked"), shut.get("how"))
+            elif h["status"] == "shown":
+                st = row_stance(h, marks)
+                if st["blocked"]:
+                    why = re.sub(r"^not eligible(?: at this company)?:\s*", "", st["why"])
+                    text += (" It is not eligible (%s), so it does not count and a report passes over it. It "
+                             "stays in the list until you skip it or the next Prepare returns it to the pool."
+                             % why)
             retired = (h.get("detail") or {}).get("retired") or {}
             if h["status"] == "skipped" and retired.get("why") == "not_eligible":
                 text = ("It was in batch %d at position %d and was taken out as not eligible: %s%s."
@@ -1663,6 +2024,14 @@ def why_dropped(conn, company):
             out.append(item)
             continue
         # A carried-over or self-pending row would otherwise "exclude" itself; history handled those above.
+        # A released one is a candidate again, so it is judged like any other, with where it went said first.
+        back = ("It went back to the pool from batch %d. " % h["batch_id"]) if h is not None else ""
+        st = row_stance(h, marks) if h is not None else None
+        red = bool(st and st["blocked"])
+        if red:
+            # Returned as red (2026-11-23): a candidate again, but what its posting said still stands.
+            why = re.sub(r"^not eligible(?: at this company)?:\s*", "", st["why"])
+            back = "It went back to the pool from batch %d as not eligible (%s). " % (h["batch_id"], why)
         v = filters.check(x, exclusions, company_key=_company_key, role_match=_same_role,
                           company_match=tracker.same_company)
         if not v["ok"]:
@@ -1682,8 +2051,13 @@ def why_dropped(conn, company):
                     text += " It scores %g, below the backlog sweep's floor of %g." % (points, floor)
                 item.update(status="backlog", text=text)
             else:
-                item.update(status="waiting",
-                            text="Eligible and not shown yet: number %d of %d waiting."
-                                 % (place.get(x["key"], 0), len(waiting)))
+                if red:
+                    text = "If it ranks again, it comes back and is read again: number %d of %d waiting."
+                elif back:
+                    text = "Eligible again: number %d of %d waiting."
+                else:
+                    text = "Eligible and not shown yet: number %d of %d waiting."
+                item.update(status="waiting", text=text % (place.get(x["key"], 0), len(waiting)))
+        item["text"] = back + item["text"]
         out.append(item)
     return out

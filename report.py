@@ -42,6 +42,11 @@ def _report_key(company, role, date):
 def report_applied(company, role, date=None, link=""):
     """-> {"app_id", "new", "counted", "company", "role", "daily": {"title", "count", "target"} or None}
     new: the report created the tracker record. counted: this report is what counted the application."""
+    with tracker.LOCK:                       # load, change and save as one step (see tracker.LOCK)
+        return _report(company, role, date, link)
+
+
+def _report(company, role, date, link):
     company, role = (company or "").strip(), (role or "").strip()
     if not company:
         raise ValueError("which company?")
