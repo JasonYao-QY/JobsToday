@@ -29,3 +29,7 @@ letters/
 *.docx
 backup-*/
 logs/
+
+# install-only: update bundles, files set aside for deletion
+updates/
+_to_delete/

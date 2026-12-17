@@ -8,6 +8,9 @@ assessments, interviews and rejections land on the same page as the rest of the 
 internship postings you are eligible for and have not seen, so a daily round of applications starts from a
 short numbered list instead of a search.
 
+**Status: version 1.0, frozen in December 2026.** It ran one full internship search, and it stays as it is
+until the next cycle starts in July 2027. [REACTIVATING.md](REACTIVATING.md) lists what to change then.
+
 <!-- Add a screenshot of the window here: ![The Today window](docs/window.png) -->
 
 ## Why
@@ -307,6 +310,31 @@ eligible, the batch has seven rows and says so.
   Today (or Python) and turn on Documents Folder; or add Today.app under Full Disk Access. Then quit and
   reopen Today.
 
+## One cycle in numbers
+
+Version 1.0 ran one internship search from September to December 2026. These counts come from that
+install's own data on the day it was frozen. The last mail scan was on 2026-11-23.
+
+| | |
+|---|---|
+| Applications tracked | 517, one record each, built from the mail about it |
+| Job messages kept | 658 |
+| Posting rows read from the public feeds | 10,386 |
+| Rows shown on the Jobs tab | 752 in 35 batches, of which 267 were applied to |
+| Posting pages read for eligibility | 316 |
+| Tests | 898, standard library only |
+
+`mail_eval.py` measures the mail rules on a labeled set of 584 real messages. The set is private, and the
+rules were tuned on it, so this is a fit and not a held-out score.
+
+| | |
+|---|---|
+| Kind of message read right | 580 of 584 |
+| Assessments, interviews and rejections missed | 1 |
+| Deadlines right to the minute | 36 of 37, none invented |
+| Employer wrong | 3 of 469 |
+| Role wrong | 15 of 373 |
+
 ## Code layout
 
 One frontend over a backend cut by feature rather than by layer, so each slice owns the minimum it needs.
@@ -379,10 +407,15 @@ With `TODAY_LLM_KEY` set, three things go to the Anthropic API, each only when a
   email addresses and phone numbers masked. Only mail the rules find ambiguous is sent; the answers are
   cached locally by Message-ID, so a message is sent once.
 
-## Notes
+## Credits
 
-Built with [Claude](https://claude.com/claude-code). The commit history is one commit per step, with the
-test suite green at each one.
+Qingyuan Yao designed the app, set its rules, directed and reviewed the work, and used it every day of the
+cycle. Most of the code and the tests were written with [Claude](https://claude.com/claude-code),
+Anthropic's AI model, in pair-programming sessions. Commits written that way carry a `Co-Authored-By: Claude`
+line.
+
+The history up to October 2026 is one commit per step. Later work arrived as larger syncs from the running
+install.
 
 ## License
 
